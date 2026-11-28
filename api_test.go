@@ -394,6 +394,30 @@ func TestRepositoryMergeMutable(t *testing.T) {
 	})
 }
 
+func TestRepositoryHasTopic(t *testing.T) {
+	r := Repository{RawConfig: map[string]string{"topics": "go,Code-Search, grpc ,,"}}
+	for topic, want := range map[string]bool{
+		"go":          true,
+		"GO":          true,
+		"code-search": true,
+		"grpc":        true,
+		"":            false,
+		"search":      false,
+		"go,grpc":     false,
+	} {
+		if got := r.HasTopic(topic); got != want {
+			t.Errorf("HasTopic(%q) = %t, want %t", topic, got, want)
+		}
+	}
+
+	var none Repository
+	for _, topic := range []string{"go", ""} {
+		if none.HasTopic(topic) {
+			t.Errorf("repository without topics: HasTopic(%q) = true", topic)
+		}
+	}
+}
+
 func TestMonthsSince1970(t *testing.T) {
 	tests := []struct {
 		name     string
