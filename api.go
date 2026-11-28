@@ -746,6 +746,22 @@ func (r *Repository) GetPriority() float64 {
 	return r.priority
 }
 
+// HasTopic reports whether topic is one of the repository's topics, ignoring
+// case. The topics are the comma-separated "topics" value of RawConfig, which
+// zoekt-git-index fills from the zoekt.topics git config. An empty topic
+// never matches.
+func (r *Repository) HasTopic(topic string) bool {
+	if topic == "" {
+		return false
+	}
+	for t := range strings.SplitSeq(r.RawConfig["topics"], ",") {
+		if strings.EqualFold(strings.TrimSpace(t), topic) {
+			return true
+		}
+	}
+	return false
+}
+
 // monthsSince1970 returns the number of months since 1970. It returns values in
 // the range [0, maxUInt16]. The upper bound is reached in the year 7431, the
 // lower bound for all dates before 1970.

@@ -50,6 +50,8 @@ func QToProto(q Q) *webserverv1.Q {
 		return &webserverv1.Q{Query: &webserverv1.Q_Boost{Boost: v.ToProto()}}
 	case *Meta:
 		return &webserverv1.Q{Query: &webserverv1.Q_Meta{Meta: v.ToProto()}}
+	case *Topic:
+		return &webserverv1.Q{Query: &webserverv1.Q_Topic{Topic: v.ToProto()}}
 	default:
 		// The following nodes do not have a proto representation:
 		// - caseQ: only used internally, not by the RPC layer
@@ -101,6 +103,8 @@ func QFromProto(p *webserverv1.Q) (Q, error) {
 		return BoostFromProto(v.Boost)
 	case *webserverv1.Q_Meta:
 		return MetaFromProto(v.Meta)
+	case *webserverv1.Q_Topic:
+		return TopicFromProto(v.Topic), nil
 	default:
 		return nil, fmt.Errorf("unknown query node %T", p.Query)
 	}
@@ -403,6 +407,14 @@ func (q *Meta) ToProto() *webserverv1.Meta {
 		Key:   q.Field,
 		Value: q.Value.String(),
 	}
+}
+
+func TopicFromProto(p *webserverv1.Topic) *Topic {
+	return &Topic{Topic: p.GetTopic()}
+}
+
+func (q *Topic) ToProto() *webserverv1.Topic {
+	return &webserverv1.Topic{Topic: q.Topic}
 }
 
 func (q *Boost) ToProto() *webserverv1.Boost {

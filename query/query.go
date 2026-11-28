@@ -533,6 +533,16 @@ func (m *Meta) String() string {
 	return fmt.Sprintf("meta.%s:%s", m.Field, m.Value)
 }
 
+// Topic matches repositories that have Topic among their topics, ignoring
+// case. See zoekt.Repository.HasTopic.
+type Topic struct {
+	Topic string
+}
+
+func (q *Topic) String() string {
+	return fmt.Sprintf("topic:%q", q.Topic)
+}
+
 func queryChildren(q Q) []Q {
 	switch s := q.(type) {
 	case *And:
