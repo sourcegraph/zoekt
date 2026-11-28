@@ -765,7 +765,8 @@ func monthsSince1970(t time.Time) uint16 {
 // computed while indexing so can't be synthesized from x.
 //
 // Note: We ignore RawConfig fields which are duplicated into Repository:
-// name and id.
+// name and id. Other RawConfig keys missing from x are removed from r, so
+// unsetting a zoekt.* git config key updates the index.
 func (r *Repository) MergeMutable(x *Repository) (mutated bool, err error) {
 	if r.ID != x.ID {
 		// Sourcegraph: strange behaviour may occur if ID changes but names don't.
@@ -793,6 +794,15 @@ func (r *Repository) MergeMutable(x *Repository) (mutated bool, err error) {
 		if r.RawConfig[k] != v {
 			mutated = true
 			r.RawConfig[k] = v
+		}
+	}
+	for k := range r.RawConfig {
+		if k == "name" || k == "id" {
+			continue
+		}
+		if _, ok := x.RawConfig[k]; !ok {
+			mutated = true
+			delete(r.RawConfig, k)
 		}
 	}
 
