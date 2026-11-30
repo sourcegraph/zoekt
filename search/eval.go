@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 
+	"github.com/RoaringBitmap/roaring/v2"
+
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/internal/tenant"
 	"github.com/sourcegraph/zoekt/internal/trace"
@@ -127,7 +129,19 @@ func (s *typeRepoSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 // It returns the number of shards that crashed while listing those
 // repositories. Their repositories are missing from the set, so callers must
 // report the crashes or the results look complete.
+//
+// A sub-query is listed only in the repositories q is limited to, see
+// repoScope. Without that, a search of a few repositories lists the sub-query
+// in every shard, and a repository outside the limit selects the repositories
+// inside it that share its name.
 func (s *typeRepoSearcher) eval(ctx context.Context, tr *trace.Trace, q query.Q) (_ query.Q, crashes int, err error) {
+	// Most queries have no type:repo sub-query, so the scope is computed for
+	// the first one.
+	var (
+		root   = q
+		scope  []query.Q
+		scoped bool
+	)
 	q = query.Map(q, func(q query.Q) query.Q {
 		if err != nil {
 			return nil
@@ -140,8 +154,20 @@ func (s *typeRepoSearcher) eval(ctx context.Context, tr *trace.Trace, q query.Q)
 
 		tr.LazyPrintf("evaluating sub-expression %s", rq)
 
+		if !scoped {
+			scope, scoped = repoScope(root), true
+		}
+		child := rq.Child
+		if len(scope) > 0 {
+			// One flat And, so the shards of other repositories are skipped
+			// before they are searched (selectRepoSet).
+			children := make([]query.Q, 0, len(scope)+1)
+			children = append(children, scope...)
+			child = &query.And{Children: append(children, child)}
+		}
+
 		var rl *zoekt.RepoList
-		rl, err = s.Streamer.List(ctx, rq.Child, nil)
+		rl, err = s.Streamer.List(ctx, child, nil)
 		if err != nil {
 			return nil
 		}
@@ -157,4 +183,36 @@ func (s *typeRepoSearcher) eval(ctx context.Context, tr *trace.Trace, q query.Q)
 		return rs
 	})
 	return q, crashes, err
+}
+
+// repoScope returns the repository filters every result of q must match:
+// each RepoIDs, RepoSet and BranchesRepos that is q or is reached from q
+// through Ands only. Results come from the repositories matching all of them,
+// so a type:repo sub-query anywhere in q only needs listing in those.
+//
+// A BranchesRepos is returned as the RepoIDs of its repositories: a type:repo
+// sub-query selects a repository that matches on any of its branches, not
+// only the branches being searched.
+func repoScope(q query.Q) []query.Q {
+	switch s := q.(type) {
+	case *query.And:
+		var scope []query.Q
+		for _, c := range s.Children {
+			scope = append(scope, repoScope(c)...)
+		}
+		return scope
+	case *query.RepoIDs, *query.RepoSet:
+		return []query.Q{q}
+	case *query.BranchesRepos:
+		if len(s.List) == 1 {
+			// Shared, not copied: queries are not modified.
+			return []query.Q{&query.RepoIDs{Repos: s.List[0].Repos}}
+		}
+		bitmaps := make([]*roaring.Bitmap, 0, len(s.List))
+		for _, br := range s.List {
+			bitmaps = append(bitmaps, br.Repos)
+		}
+		return []query.Q{&query.RepoIDs{Repos: roaring.FastOr(bitmaps...)}}
+	}
+	return nil
 }
