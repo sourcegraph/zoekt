@@ -100,6 +100,10 @@ This will fetch all repos under 'github.com/apache', then index the repositories
 periodically fetching and indexing new data, and cleaning up logfiles. See [config.go](cmd/zoekt-indexserver/config.go)
 for more details on this configuration.
 
+For GitLab, set `"Membership": true` to limit project discovery to projects the
+authenticated user is a member of. When omitted or false, all projects visible
+to the token are considered.
+
 #### Starting the web server
 
     go install github.com/sourcegraph/zoekt/cmd/zoekt-webserver@latest
