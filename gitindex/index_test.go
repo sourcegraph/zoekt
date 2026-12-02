@@ -130,7 +130,7 @@ func TestGetCommitBranchPrefix(t *testing.T) {
 		{"option-like name without prefix", "", "--output=x", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			commit, err := getCommit(repo, tt.prefix, tt.ref)
+			commit, err := getCommit(repo, tt.prefix, tt.ref, nil)
 			if tt.want == "" {
 				if !errors.Is(err, plumbing.ErrReferenceNotFound) {
 					t.Errorf("getCommit(%q, %q) error = %v, want reference not found", tt.prefix, tt.ref, err)
@@ -2250,11 +2250,61 @@ func TestGetCommitIgnoresInheritedGitDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commit, err := getCommit(repo, "refs/heads/", "main")
+	commit, err := getCommit(repo, "refs/heads/", "main", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := commit.Hash.String(); got != want {
 		t.Errorf("getCommit resolved main to %s, want %s from the indexed repository", got, want)
+	}
+}
+
+// TestIndexGitRepo_GitEnv checks that Options.GitEnv reaches the git processes
+// that read blobs: in a partial clone missing a file's blob, git fetches it
+// from the promisor remote by default, and skips it with GIT_NO_LAZY_FETCH=1.
+func TestIndexGitRepo_GitEnv(t *testing.T) {
+	repoDir, _ := createTestRepo(t)
+	testutil.RunGit(t, repoDir, "config", "uploadpack.allowFilter", "true")
+
+	for _, tc := range []struct {
+		name        string
+		env         []string
+		wantIndexed bool
+	}{
+		{name: "lazy fetch", wantIndexed: true},
+		{name: "no lazy fetch", env: []string{"GIT_NO_LAZY_FETCH=1"}, wantIndexed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// large.bin is 64 KiB, so the clone lacks its blob.
+			clone := filepath.Join(t.TempDir(), "clone.git")
+			testutil.RunGit(t, filepath.Dir(clone), "clone", "--bare", "--filter=blob:limit=1k", "file://"+repoDir, clone)
+
+			indexDir := t.TempDir()
+			opts := Options{
+				RepoDir:  clone,
+				Branches: []string{"main"},
+				GitEnv:   tc.env,
+				BuildOptions: index.Options{
+					RepositoryDescription: zoekt.Repository{Name: "repo"},
+					IndexDir:              indexDir,
+				},
+			}
+			if _, err := IndexGitRepo(opts); err != nil {
+				t.Fatalf("IndexGitRepo: %v", err)
+			}
+
+			searcher, err := search.NewDirectorySearcher(indexDir)
+			if err != nil {
+				t.Fatalf("NewDirectorySearcher: %v", err)
+			}
+			defer searcher.Close()
+			res, err := searcher.Search(context.Background(), &query.Substring{Pattern: "0123456789abcdef", Content: true}, &zoekt.SearchOptions{})
+			if err != nil {
+				t.Fatalf("Search: %v", err)
+			}
+			if got := len(res.Files) == 1; got != tc.wantIndexed {
+				t.Fatalf("large.bin content indexed = %v, want %v", got, tc.wantIndexed)
+			}
+		})
 	}
 }

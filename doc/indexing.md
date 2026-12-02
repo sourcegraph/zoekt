@@ -57,7 +57,9 @@ subprocess can use memory proportional to the uncompressed blob size, even
 though Zoekt skips the file.
 
 With Git 2.45 or newer, set `GIT_NO_LAZY_FETCH=1` when running `zoekt-git-index`
-to index only locally available content. Fetch all content you want indexed
+to index only locally available content. Programs that call `gitindex` as a
+library can pass it in `gitindex.Options.GitEnv` instead of setting it in their
+own environment. Fetch all content you want indexed
 first, including any large-file exceptions. Disabling lazy fetching on an
 arbitrary partial clone can otherwise omit wanted content from search results.
 

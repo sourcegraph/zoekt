@@ -33,15 +33,17 @@ import (
 
 type catfileReaderOptions struct {
 	filterSpec string
+	// env holds extra environment variables for git, as Options.GitEnv.
+	env []string
 }
 
 // checkCatfileFilterSupport checks whether git supports filtering cat-file
 // batch output. The feature was added in Git 2.50, but probing the command also
 // supports vendor backports without relying on version-string parsing.
-func checkCatfileFilterSupport(repoDir, filterSpec string) error {
+func checkCatfileFilterSupport(repoDir, filterSpec string, env []string) error {
 	cmd := exec.Command("git", "cat-file", "--batch-check", "--filter="+filterSpec)
 	cmd.Dir = repoDir
-	cmd.Env = noLazyFetchEnv()
+	cmd.Env = gitEnv(env)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -55,11 +57,10 @@ func checkCatfileFilterSupport(repoDir, filterSpec string) error {
 	return nil
 }
 
-// noLazyFetchEnv keeps git from fetching objects missing from a partial clone
-// from its promisor remote one by one. Blobs a fetch filtered out are skipped
-// instead, as they are with go-git.
-func noLazyFetchEnv() []string {
-	return append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+// gitEnv returns the environment of a git process: this process's
+// environment plus extra, as Options.GitEnv.
+func gitEnv(extra []string) []string {
+	return append(os.Environ(), extra...)
 }
 
 // catfileReader provides streaming access to git blob objects via a pipelined
@@ -127,7 +128,7 @@ func newCatfileReader(repoDir string, ids []plumbing.Hash, opts catfileReaderOpt
 
 	cmd := exec.Command("git", args...)
 	cmd.Dir = repoDir
-	cmd.Env = noLazyFetchEnv()
+	cmd.Env = gitEnv(opts.env)
 	// Stdout EOF alone does not reveal why git exited. Buffer stderr so it can
 	// be attached to the process error after Wait completes.
 	stderr := &bytes.Buffer{}

@@ -180,12 +180,13 @@ func setTemplates(repo *zoekt.Repository, u *url.URL, typ string) error {
 
 // getCommit returns the commit for a branch name or revision. With a branch
 // prefix, the branch in that namespace wins. The git binary resolves the name,
-// unless ZOEKT_DISABLE_CATFILE_BATCH=true selects the go-git fallback.
-func getCommit(repo *git.Repository, prefix, ref string) (*object.Commit, error) {
+// unless ZOEKT_DISABLE_CATFILE_BATCH=true selects the go-git fallback. env
+// holds extra environment variables for git, as Options.GitEnv.
+func getCommit(repo *git.Repository, prefix, ref string, env []string) (*object.Commit, error) {
 	var id plumbing.Hash
 	var err error
 	if gitDir, ok := repoGitDir(repo); ok && !gitBinaryDisabled() {
-		id, err = resolveCommit(gitDir, prefix, ref)
+		id, err = resolveCommit(gitDir, prefix, ref, env)
 	} else {
 		id, err = resolveCommitGoGit(repo, prefix, ref)
 	}
@@ -508,6 +509,12 @@ type Options struct {
 	// List of branch names to index, e.g. []string{"HEAD", "stable"}
 	Branches []string
 
+	// GitEnv holds extra environment variables, as "KEY=value", for the git
+	// processes indexing starts, on top of this process's environment. For
+	// example, GIT_NO_LAZY_FETCH=1 keeps git from fetching blobs missing from
+	// a partial clone (see doc/indexing.md).
+	GitEnv []string
+
 	// DeltaShardNumberFallbackThreshold defines an upper limit (inclusive) on the number of preexisting shards
 	// that can exist before attempting another delta build. If the number of preexisting shards exceeds this threshold,
 	// then a normal build will be performed instead.
@@ -633,7 +640,7 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 		return false, fmt.Errorf("expandBranches: %w", err)
 	}
 	for _, b := range branches {
-		commit, err := getCommit(repo, opts.BranchPrefix, b)
+		commit, err := getCommit(repo, opts.BranchPrefix, b, opts.GitEnv)
 		if err != nil {
 			if opts.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
 				continue
@@ -767,7 +774,7 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 	}
 	filterSpec := catfileFilterSpec(opts)
 	if useCatfileBatch && filterSpec != "" {
-		if err := checkCatfileFilterSupport(opts.RepoDir, filterSpec); err != nil {
+		if err := checkCatfileFilterSupport(opts.RepoDir, filterSpec, opts.GitEnv); err != nil {
 			useCatfileBatch = false
 			slog.Warn("git cat-file does not support --filter, using go-git", "error", err)
 		}
@@ -795,6 +802,7 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 	if len(mainRepoIDs) > 0 {
 		crOpts := catfileReaderOptions{
 			filterSpec: filterSpec,
+			env:        opts.GitEnv,
 		}
 		cr, err := newCatfileReader(opts.RepoDir, mainRepoIDs, crOpts)
 		if err != nil {
@@ -1088,7 +1096,7 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	branchToIgnore := make(map[string]*ignore.Matcher, len(branches))
 
 	for _, b := range branches {
-		commit, err := getCommit(repository, options.BranchPrefix, b)
+		commit, err := getCommit(repository, options.BranchPrefix, b, options.GitEnv)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("getting last current commit for branch %q: %w", b, err)
 		}
@@ -1118,7 +1126,7 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	// loop over all branches, calculate the diff between our
 	// last indexed commit and the current commit, and add files mentioned in the diff
 	for _, branch := range existingRepository.Branches {
-		lastIndexedCommit, err := getCommit(repository, "", branch.Version)
+		lastIndexedCommit, err := getCommit(repository, "", branch.Version, options.GitEnv)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("getting last indexed commit for branch %q: %w", branch.Name, err)
 		}
@@ -1296,7 +1304,7 @@ func prepareNormalBuildRecurse(options Options, repository *git.Repository, repo
 				continue
 			}
 		} else {
-			commit, err = getCommit(repository, options.BranchPrefix, b)
+			commit, err = getCommit(repository, options.BranchPrefix, b, options.GitEnv)
 		}
 		if err != nil {
 			if options.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
