@@ -20,28 +20,28 @@ import (
 // With a prefix, ref names a branch in that namespace: <prefix>/<ref> wins over
 // any other ref or object ID of the same name. Otherwise, such as for HEAD, a
 // tag or an object ID, ref resolves as git resolves it.
-func resolveCommit(gitDir, prefix, ref string) (plumbing.Hash, error) {
+func resolveCommit(gitDir, prefix, ref string, env []string) (plumbing.Hash, error) {
 	if prefix != "" {
 		name := path.Join(prefix, ref)
 		// git would also expand the shorthand heads/x to refs/heads/heads/x.
 		if kind, _, _ := strings.Cut(name, "/"); kind == "heads" || kind == "tags" || kind == "remotes" {
 			name = "refs/" + name
 		}
-		id, err := revParseCommit(gitDir, name)
+		id, err := revParseCommit(gitDir, name, env)
 		if !errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return id, err
 		}
 	}
-	return revParseCommit(gitDir, ref)
+	return revParseCommit(gitDir, ref, env)
 }
 
-func revParseCommit(gitDir, rev string) (plumbing.Hash, error) {
+func revParseCommit(gitDir, rev string, env []string) (plumbing.Hash, error) {
 	// Without --end-of-options, which needs git 2.30, a leading dash would be an
 	// option. No ref name starts with one.
 	if strings.HasPrefix(rev, "-") {
 		return plumbing.ZeroHash, plumbing.ErrReferenceNotFound
 	}
-	cmd := gitCommand(gitDir, "rev-parse", "--verify", "--quiet", rev+"^{commit}")
+	cmd := gitCommand(gitDir, env, "rev-parse", "--verify", "--quiet", rev+"^{commit}")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -62,11 +62,12 @@ func revParseCommit(gitDir, rev string) (plumbing.Hash, error) {
 // gitCommand returns a git command that runs in the git directory gitDir.
 // GIT_DIR=. keeps git from using an inherited GIT_DIR or searching parent
 // directories for another repository, as Sourcegraph's gitserver does. Like
-// go-git, git never fetches missing objects from a promisor remote here.
-func gitCommand(gitDir string, args ...string) *exec.Cmd {
+// go-git, git never fetches missing objects from a promisor remote here. env
+// holds extra environment variables, as Options.GitEnv.
+func gitCommand(gitDir string, env []string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = gitDir
-	cmd.Env = append(os.Environ(), "GIT_DIR=.", "GIT_NO_LAZY_FETCH=1")
+	cmd.Env = append(gitEnv(env), "GIT_DIR=.", "GIT_NO_LAZY_FETCH=1")
 	return cmd
 }
 

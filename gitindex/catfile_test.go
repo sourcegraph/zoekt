@@ -268,7 +268,7 @@ func TestCatfileReader_Excluded(t *testing.T) {
 	t.Parallel()
 
 	repoDir, blobs := createTestRepo(t)
-	if err := checkCatfileFilterSupport(repoDir, "blob:limit=1k"); err != nil {
+	if err := checkCatfileFilterSupport(repoDir, "blob:limit=1k", nil); err != nil {
 		t.Skipf("installed git does not support cat-file --filter (available in Git 2.50+): %v", err)
 	}
 

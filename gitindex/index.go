@@ -39,6 +39,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/filesystem"
+	"github.com/go-git/go-git/v5/utils/merkletrie"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/ignore"
@@ -179,12 +180,13 @@ func setTemplates(repo *zoekt.Repository, u *url.URL, typ string) error {
 
 // getCommit returns the commit for a branch name or revision. With a branch
 // prefix, the branch in that namespace wins. The git binary resolves the name,
-// unless ZOEKT_DISABLE_CATFILE_BATCH=true selects the go-git fallback.
-func getCommit(repo *git.Repository, prefix, ref string) (*object.Commit, error) {
+// unless ZOEKT_DISABLE_CATFILE_BATCH=true selects the go-git fallback. env
+// holds extra environment variables for git, as Options.GitEnv.
+func getCommit(repo *git.Repository, prefix, ref string, env []string) (*object.Commit, error) {
 	var id plumbing.Hash
 	var err error
 	if gitDir, ok := repoGitDir(repo); ok && !gitBinaryDisabled() {
-		id, err = resolveCommit(gitDir, prefix, ref)
+		id, err = resolveCommit(gitDir, prefix, ref, env)
 	} else {
 		id, err = resolveCommitGoGit(repo, prefix, ref)
 	}
@@ -507,6 +509,12 @@ type Options struct {
 	// List of branch names to index, e.g. []string{"HEAD", "stable"}
 	Branches []string
 
+	// GitEnv holds extra environment variables, as "KEY=value", for the git
+	// processes indexing starts, on top of this process's environment. For
+	// example, GIT_NO_LAZY_FETCH=1 keeps git from fetching blobs missing from
+	// a partial clone (see doc/indexing.md).
+	GitEnv []string
+
 	// DeltaShardNumberFallbackThreshold defines an upper limit (inclusive) on the number of preexisting shards
 	// that can exist before attempting another delta build. If the number of preexisting shards exceeds this threshold,
 	// then a normal build will be performed instead.
@@ -570,14 +578,25 @@ func expandBranches(repo *git.Repository, bs []string, prefix string) ([]string,
 // updated when DryRun is set. This can be informative if doing incremental
 // indexing.
 func IndexGitRepo(opts Options) (bool, error) {
-	return indexGitRepo(opts, gitIndexConfig{})
+	return indexGitRepo(context.Background(), opts, gitIndexConfig{})
+}
+
+// IndexGitRepoContext is IndexGitRepo, but stops reading documents and
+// building shards once ctx is done. It then discards the shards built so far and returns ctx's error.
+func IndexGitRepoContext(ctx context.Context, opts Options) (bool, error) {
+	updated, err := indexGitRepo(ctx, opts, gitIndexConfig{})
+	if err != nil && ctx.Err() != nil {
+		// Report the cancellation rather than the builder failure it caused.
+		return false, ctx.Err()
+	}
+	return updated, err
 }
 
 // indexGitRepo indexes the git repository as specified by the options and the provided gitIndexConfig.
 // The returned bool indicates whether the index was updated, or would be
 // updated when DryRun is set. This can be informative if doing incremental
 // indexing.
-func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
+func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (bool, error) {
 	prepareDeltaBuild := prepareDeltaBuild
 	if config.prepareDeltaBuild != nil {
 		prepareDeltaBuild = config.prepareDeltaBuild
@@ -621,7 +640,7 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 		return false, fmt.Errorf("expandBranches: %w", err)
 	}
 	for _, b := range branches {
-		commit, err := getCommit(repo, opts.BranchPrefix, b)
+		commit, err := getCommit(repo, opts.BranchPrefix, b, opts.GitEnv)
 		if err != nil {
 			if opts.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
 				continue
@@ -717,6 +736,9 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	// Only Finish after all input has been read. On an input error, discard
 	// staged shards instead of publishing an incomplete repository.
 	defer builder.Abort()
+	// Shard builds run in the background and can each take a while, so
+	// cancellation must reach them too, not only the document loop below.
+	defer context.AfterFunc(ctx, builder.Cancel)()
 
 	for _, f := range changedOrRemovedFiles {
 		builder.MarkFileAsChangedOrRemoved(f)
@@ -752,7 +774,7 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	}
 	filterSpec := catfileFilterSpec(opts)
 	if useCatfileBatch && filterSpec != "" {
-		if err := checkCatfileFilterSupport(opts.RepoDir, filterSpec); err != nil {
+		if err := checkCatfileFilterSupport(opts.RepoDir, filterSpec, opts.GitEnv); err != nil {
 			useCatfileBatch = false
 			slog.Warn("git cat-file does not support --filter, using go-git", "error", err)
 		}
@@ -780,19 +802,23 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	if len(mainRepoIDs) > 0 {
 		crOpts := catfileReaderOptions{
 			filterSpec: filterSpec,
+			env:        opts.GitEnv,
 		}
 		cr, err := newCatfileReader(opts.RepoDir, mainRepoIDs, crOpts)
 		if err != nil {
 			return false, fmt.Errorf("newCatfileReader: %w", err)
 		}
 
-		if err := indexCatfileBlobs(cr, mainRepoKeys, repos, opts, builder); err != nil {
+		if err := indexCatfileBlobs(ctx, cr, mainRepoKeys, repos, opts, builder); err != nil {
 			return false, err
 		}
 	}
 
 	// Index submodule blobs via go-git.
 	for idx, key := range submoduleKeys {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		doc, err := createDocument(key, repos, opts.BuildOptions)
 		if err != nil {
 			return false, err
@@ -814,13 +840,16 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 // builder. Large blobs are skipped without reading content into memory.
 // keys must correspond 1:1 (in order) with the ids passed to newCatfileReader.
 // The reader is always closed when this function returns.
-func indexCatfileBlobs(cr *catfileReader, keys []fileKey, repos map[fileKey]BlobLocation, opts Options, builder *index.Builder) error {
+func indexCatfileBlobs(ctx context.Context, cr *catfileReader, keys []fileKey, repos map[fileKey]BlobLocation, opts Options, builder *index.Builder) error {
 	defer cr.Close()
 
 	slab := newContentSlab(16 << 20) // 16 MB per slab
 	missingFiles := 0
 
 	for idx, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		size, missing, excluded, err := cr.Next()
 		if err != nil {
 			return fmt.Errorf("cat-file next for %s: %w", key.FullPath(), err)
@@ -1067,7 +1096,7 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	branchToIgnore := make(map[string]*ignore.Matcher, len(branches))
 
 	for _, b := range branches {
-		commit, err := getCommit(repository, options.BranchPrefix, b)
+		commit, err := getCommit(repository, options.BranchPrefix, b, options.GitEnv)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("getting last current commit for branch %q: %w", b, err)
 		}
@@ -1097,7 +1126,7 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	// loop over all branches, calculate the diff between our
 	// last indexed commit and the current commit, and add files mentioned in the diff
 	for _, branch := range existingRepository.Branches {
-		lastIndexedCommit, err := getCommit(repository, "", branch.Version)
+		lastIndexedCommit, err := getCommit(repository, "", branch.Version, options.GitEnv)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("getting last indexed commit for branch %q: %w", branch.Name, err)
 		}
@@ -1113,14 +1142,24 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 		}
 
 		for i, c := range changes {
-			oldFile, newFile, err := c.Files()
+			// Only tree entries are read, never blobs: the last indexed
+			// commit's blobs may be absent, such as when only its trees were
+			// fetched, and the new commit's large blobs may be filtered out.
+			action, err := c.Action()
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("change #%d: getting files before and after change: %w", i, err)
+				return nil, nil, nil, fmt.Errorf("change #%d: %w", i, err)
+			}
+			added := action == merkletrie.Insert || action == merkletrie.Modify
+			removed := action == merkletrie.Delete || action == merkletrie.Modify
+			// Like Change.Files, skip changes to anything but files, such as
+			// submodules.
+			if (added && !c.To.TreeEntry.Mode.IsFile()) || (removed && !c.From.TreeEntry.Mode.IsFile()) {
+				continue
 			}
 
-			if newFile != nil {
-				// note: newFile.Name could be a path that isn't relative to the repository root - using the
-				// change's Name field is the only way that @ggilmore saw to get the full path relative to the root
+			if added {
+				// note: the entry name is relative to its tree - the change's Name field is the path
+				// relative to the repository root
 				newFileRelativeRootPath := c.To.Name
 
 				// TODO@ggilmore: HACK - remove once ignore files are supported in delta builds
@@ -1131,7 +1170,7 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 				// either file is added or renamed, so we need to add the new version to the build,
 				// unless a normal build would skip it because of the ignore file.
 				if !branchToIgnore[branch.Name].Match(newFileRelativeRootPath) {
-					file := fileKey{Path: newFileRelativeRootPath, ID: newFile.Hash}
+					file := fileKey{Path: newFileRelativeRootPath, ID: c.To.TreeEntry.Hash}
 					if existing, ok := repos[file]; ok {
 						existing.Branches = append(existing.Branches, branch.Name)
 						repos[file] = existing
@@ -1145,13 +1184,11 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 				}
 			}
 
-			if oldFile == nil {
+			if !removed {
 				// file added - nothing more to do
 				continue
 			}
 
-			// Note: oldFile.Name could be a path that isn't relative to the repository root - using the
-			// change's "Name" field is the only way that ggilmore saw to get the full path relative to the root
 			oldFileRelativeRootPath := c.From.Name
 
 			if oldFileRelativeRootPath == ignore.IgnoreFile {
@@ -1165,17 +1202,19 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 					continue
 				}
 
-				f, err := currentTree.File(oldFileRelativeRootPath)
-				if err != nil {
+				entry, err := currentTree.FindEntry(oldFileRelativeRootPath)
+				if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
 					// the file doesn't exist in this branch
-					if errors.Is(err, object.ErrFileNotFound) {
-						continue
-					}
-
-					return nil, nil, nil, fmt.Errorf("getting hash for file %q in branch %q: %w", oldFile.Name, b, err)
+					continue
+				}
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("getting hash for file %q in branch %q: %w", oldFileRelativeRootPath, b, err)
+				}
+				if !entry.Mode.IsFile() {
+					continue
 				}
 
-				file := fileKey{Path: oldFileRelativeRootPath, ID: f.ID()}
+				file := fileKey{Path: oldFileRelativeRootPath, ID: entry.Hash}
 				if existing, ok := repos[file]; ok {
 					existing.Branches = append(existing.Branches, b)
 					repos[file] = existing
@@ -1265,7 +1304,7 @@ func prepareNormalBuildRecurse(options Options, repository *git.Repository, repo
 				continue
 			}
 		} else {
-			commit, err = getCommit(repository, options.BranchPrefix, b)
+			commit, err = getCommit(repository, options.BranchPrefix, b, options.GitEnv)
 		}
 		if err != nil {
 			if options.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
