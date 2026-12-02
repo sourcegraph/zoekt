@@ -360,6 +360,62 @@ func TestRepositoryMergeMutable(t *testing.T) {
 			t.Fatalf("got different Repository, %v vs %v", a, b)
 		}
 	})
+	t.Run("removed RawConfig key", func(t *testing.T) {
+		// Unsetting a zoekt.* git config key such as zoekt.topics has to
+		// update the index instead of keeping the old value.
+		r := Repository{Name: "name", RawConfig: map[string]string{"public": "1", "topics": "go,search"}}
+		x := Repository{Name: "name", RawConfig: map[string]string{"public": "1"}}
+		mutated, err := r.MergeMutable(&x)
+		if err != nil {
+			t.Fatalf("got err %v", err)
+		}
+		if !mutated {
+			t.Fatalf("want mutated=true, got false")
+		}
+		if want := map[string]string{"public": "1"}; !reflect.DeepEqual(r.RawConfig, want) {
+			t.Fatalf("got RawConfig %v, want %v", r.RawConfig, want)
+		}
+	})
+	t.Run("RawConfig name and id are not compared", func(t *testing.T) {
+		// The Sourcegraph indexserver writes zoekt.name to git config but
+		// leaves it out of the RawConfig it compares against.
+		r := Repository{Name: "name", RawConfig: map[string]string{"name": "name", "id": "1", "public": "1"}}
+		x := Repository{Name: "name", RawConfig: map[string]string{"public": "1"}}
+		mutated, err := r.MergeMutable(&x)
+		if err != nil {
+			t.Fatalf("got err %v", err)
+		}
+		if mutated {
+			t.Fatalf("want mutated=false, got true")
+		}
+		if want := map[string]string{"name": "name", "id": "1", "public": "1"}; !reflect.DeepEqual(r.RawConfig, want) {
+			t.Fatalf("got RawConfig %v, want %v", r.RawConfig, want)
+		}
+	})
+}
+
+func TestRepositoryHasTopic(t *testing.T) {
+	r := Repository{RawConfig: map[string]string{"topics": "go,Code-Search, grpc ,,"}}
+	for topic, want := range map[string]bool{
+		"go":          true,
+		"GO":          true,
+		"code-search": true,
+		"grpc":        true,
+		"":            false,
+		"search":      false,
+		"go,grpc":     false,
+	} {
+		if got := r.HasTopic(topic); got != want {
+			t.Errorf("HasTopic(%q) = %t, want %t", topic, got, want)
+		}
+	}
+
+	var none Repository
+	for _, topic := range []string{"go", ""} {
+		if none.HasTopic(topic) {
+			t.Errorf("repository without topics: HasTopic(%q) = true", topic)
+		}
+	}
 }
 
 func TestMonthsSince1970(t *testing.T) {

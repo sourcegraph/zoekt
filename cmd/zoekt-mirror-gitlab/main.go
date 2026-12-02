@@ -199,6 +199,10 @@ func fetchProjects(destDir, token string, projects []*gitlab.Project) {
 			"zoekt.archived": marshalBool(p.Archived),
 			"zoekt.fork":     marshalBool(p.ForkedFromProject != nil),
 			"zoekt.public":   marshalBool(p.Visibility == gitlab.PublicVisibility),
+
+			// An empty value unsets the key, so removed topics are removed
+			// from the index too.
+			"zoekt.topics": strings.Join(p.Topics, ","),
 		}
 
 		cloneURL := p.HTTPURLToRepo
