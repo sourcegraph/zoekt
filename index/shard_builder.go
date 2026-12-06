@@ -16,9 +16,11 @@ package index
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"hash/crc64"
+	"math/bits"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -56,12 +58,13 @@ func HostnameBestEffort() string {
 // Store character (unicode codepoint) offset (in bytes) this often.
 const runeOffsetFrequency = 100
 
-// postingList holds the varint-encoded delta data and last offset for a
-// single ngram. Stored by pointer in the asciiPostings array or the
-// postings map so appending to data does not require rewriting the
-// map entry or array slot.
-type postingList struct {
-	data    []byte
+// ngramPostings describes the posting list of one ngram: the varint-encoded
+// deltas between its offsets. While documents are added, size counts the
+// encoded bytes; while the list is encoded, it is the write position.
+// lastOff is the offset of the ngram's last occurrence so far.
+type ngramPostings struct {
+	ng      ngram
+	size    uint32
 	lastOff uint32
 }
 
@@ -74,25 +77,20 @@ func asciiNgramIndex(a, b, c byte) uint32 {
 	return uint32(a)<<14 | uint32(b)<<7 | uint32(c)
 }
 
-// asciiIndexToNgram converts a 21-bit ASCII array index back to the
-// canonical ngram encoding (rune[0]<<42 | rune[1]<<21 | rune[2]).
-func asciiIndexToNgram(idx uint32) ngram {
-	r0 := uint64(idx >> 14)
-	r1 := uint64((idx >> 7) & 0x7f)
-	r2 := uint64(idx & 0x7f)
-	return ngram(r0<<42 | r1<<21 | r2)
-}
-
+// postingsBuilder collects the trigrams of a shard's strings. It does not
+// keep their posting lists, which would take more memory than the strings
+// themselves: it only counts how large each list is. Writing the shard
+// encodes the lists from the strings again, into one buffer of exactly the
+// size they need (see encode).
 type postingsBuilder struct {
-	// ASCII trigrams use direct-indexed array (zero hash/probe cost).
-	// Non-ASCII trigrams fall back to the map.
-	asciiPostings [1 << asciiNgramBits]*postingList
-	postings      map[ngram]*postingList
-
-	// asciiPopulated tracks which indices in asciiPostings are non-nil,
-	// so reset() and writePostings iterate only populated slots — O(n)
-	// where n is unique ASCII trigrams (~275K) instead of O(2M).
-	asciiPopulated []uint32
+	// lists holds the ngrams seen so far in the order they were seen.
+	lists []ngramPostings
+	// asciiLists maps an ASCII trigram's asciiNgramIndex to 1 + its index
+	// in lists, or 0 if it was not seen, without the cost of hashing.
+	// It is allocated on first use.
+	asciiLists []uint32
+	// otherLists maps the other ngrams to their index in lists.
+	otherLists map[ngram]uint32
 
 	// To support UTF-8 searching, we must map back runes to byte
 	// offsets. As a first attempt, we sample regularly. The
@@ -107,51 +105,60 @@ type postingsBuilder struct {
 	endByte  uint32
 }
 
-// Initial capacity for each posting list's byte slice. On the
-// kubernetes corpus (282K unique trigrams), the median posting list is
-// 10 bytes and 78% are under 64 bytes (power-law distribution).
-// Pre-allocating 64 covers the majority without the 244 MB waste that
-// a mean-based value (1024) would cause.
-const initialPostingCap = 64
-
-// estimateNgrams returns a pre-size hint for the non-ASCII postings map,
-// derived from the maximum shard content size. Intentionally over-estimates
-// (the map only holds non-ASCII trigrams) to avoid rehashing.
-func estimateNgrams(shardMaxBytes int) int {
-	n := max(shardMaxBytes/600, 1024)
-	return n
-}
-
-func newPostingsBuilder(shardMaxBytes int) *postingsBuilder {
+func newPostingsBuilder() *postingsBuilder {
 	return &postingsBuilder{
-		postings:     make(map[ngram]*postingList, estimateNgrams(shardMaxBytes)),
+		otherLists:   map[ngram]uint32{},
 		isPlainASCII: true,
 	}
 }
 
-// reset clears the builder for reuse. All postingList allocations
-// (backing arrays, map entries, ASCII array slots) are retained so the
-// next shard build avoids re-allocating them.
-// Uses asciiPopulated to reset only populated slots — O(populated)
-// instead of O(2M). Slots are kept non-nil with data truncated to
-// len 0; the hot path uses len(pl.data)==0 to re-record them in
-// asciiPopulated for the next shard.
+// reset clears the builder for reuse, keeping its allocations.
 func (s *postingsBuilder) reset() {
-	for _, idx := range s.asciiPopulated {
-		pl := s.asciiPostings[idx]
-		pl.data = pl.data[:0]
-		pl.lastOff = 0
+	if s.asciiLists != nil {
+		for _, l := range s.lists {
+			if r := ngramToRunes(l.ng); r[0] < utf8.RuneSelf && r[1] < utf8.RuneSelf && r[2] < utf8.RuneSelf {
+				s.asciiLists[asciiNgramIndex(byte(r[0]), byte(r[1]), byte(r[2]))] = 0
+			}
+		}
 	}
-	s.asciiPopulated = s.asciiPopulated[:0]
-	for _, pl := range s.postings {
-		pl.data = pl.data[:0]
-		pl.lastOff = 0
-	}
+	clear(s.otherLists)
+	s.lists = s.lists[:0]
 	s.runeOffsets = s.runeOffsets[:0]
 	s.runeCount = 0
 	s.isPlainASCII = true
 	s.endRunes = s.endRunes[:0]
 	s.endByte = 0
+}
+
+// list returns the posting list of the trigram ending in runeGram, adding
+// it if add is set.
+func (s *postingsBuilder) list(runeGram [3]rune) *ngramPostings {
+	if runeGram[0] < utf8.RuneSelf && runeGram[1] < utf8.RuneSelf && runeGram[2] < utf8.RuneSelf {
+		if s.asciiLists == nil {
+			s.asciiLists = make([]uint32, 1<<asciiNgramBits)
+		}
+		idx := asciiNgramIndex(byte(runeGram[0]), byte(runeGram[1]), byte(runeGram[2]))
+		i := s.asciiLists[idx]
+		if i == 0 {
+			s.lists = append(s.lists, ngramPostings{ng: runesToNGram(runeGram)})
+			i = uint32(len(s.lists))
+			s.asciiLists[idx] = i
+		}
+		return &s.lists[i-1]
+	}
+	ng := runesToNGram(runeGram)
+	i, ok := s.otherLists[ng]
+	if !ok {
+		s.lists = append(s.lists, ngramPostings{ng: ng})
+		i = uint32(len(s.lists) - 1)
+		s.otherLists[ng] = i
+	}
+	return &s.lists[i]
+}
+
+// uvarintLen returns the length of x's varint encoding.
+func uvarintLen(x uint32) uint32 {
+	return uint32(bits.Len32(x|1)+6) / 7
 }
 
 // Store trigram offsets for the given UTF-8 data. The
@@ -161,7 +168,6 @@ func (s *postingsBuilder) newSearchableString(data []byte, byteSections []Docume
 	dest := searchableString{
 		data: data,
 	}
-	var buf [8]byte
 	var runeGram [3]rune
 
 	var runeIndex uint32
@@ -206,39 +212,9 @@ func (s *postingsBuilder) newSearchableString(data []byte, byteSections []Docume
 		}
 
 		newOff := endRune + uint32(runeIndex) - 2
-
-		// ASCII trigrams use direct-indexed array (no hash/probe).
-		var pl *postingList
-		if runeGram[0] < utf8.RuneSelf && runeGram[1] < utf8.RuneSelf && runeGram[2] < utf8.RuneSelf {
-			idx := asciiNgramIndex(byte(runeGram[0]), byte(runeGram[1]), byte(runeGram[2]))
-			pl = s.asciiPostings[idx]
-			if pl == nil {
-				pl = &postingList{data: make([]byte, 0, initialPostingCap)}
-				s.asciiPostings[idx] = pl
-				s.asciiPopulated = append(s.asciiPopulated, idx)
-			} else if len(pl.data) == 0 {
-				// Retained from a previous shard (pool reuse) — re-record
-				// in asciiPopulated for this shard's writePostings.
-				s.asciiPopulated = append(s.asciiPopulated, idx)
-			}
-		} else {
-			ng := runesToNGram(runeGram)
-			pl = s.postings[ng]
-			if pl == nil {
-				pl = &postingList{data: make([]byte, 0, initialPostingCap)}
-				s.postings[ng] = pl
-			}
-		}
-		delta := uint64(newOff - pl.lastOff)
-		if delta < 0x80 {
-			// Single-byte varint fast path: ~80% of deltas are < 128.
-			// append(slice, byte) is cheaper than append(slice, slice...).
-			pl.data = append(pl.data, byte(delta))
-		} else {
-			m := binary.PutUvarint(buf[:], delta)
-			pl.data = append(pl.data, buf[:m]...)
-		}
-		pl.lastOff = newOff
+		l := s.list(runeGram)
+		l.size += uvarintLen(newOff - l.lastOff)
+		l.lastOff = newOff
 	}
 	s.runeCount += runeIndex
 
@@ -265,6 +241,76 @@ func (s *postingsBuilder) newSearchableString(data []byte, byteSections []Docume
 	s.endRunes = append(s.endRunes, s.runeCount)
 	s.endByte += dataSz
 	return &dest, runeSecs, nil
+}
+
+// encode encodes the posting lists of strs, the strings the builder was
+// given in the same order, into buf, which must hold the sum of their sizes.
+// It returns the lists sorted by ngram, the order in which they follow each
+// other in buf.
+func (s *postingsBuilder) encode(strs []*searchableString, buf []byte) ([]ngramPostings, error) {
+	sorted := slices.Clone(s.lists)
+	slices.SortFunc(sorted, func(a, b ngramPostings) int { return cmp.Compare(a.ng, b.ng) })
+	// pos is where each list's next delta goes, by its index in s.lists,
+	// and last the offset of its last occurrence encoded so far.
+	pos := make([]uint32, len(s.lists))
+	last := make([]uint32, len(s.lists))
+	var end uint32
+	for _, l := range sorted {
+		pos[s.index(l.ng)] = end
+		end += l.size
+	}
+	if int(end) != len(buf) {
+		return nil, fmt.Errorf("postings buffer has %d bytes, want %d", len(buf), end)
+	}
+
+	// This loop must find the same trigrams at the same offsets as
+	// newSearchableString.
+	var endRune uint32
+	for _, str := range strs {
+		data := str.data
+		var runeGram [3]rune
+		var runeIndex uint32
+		for ; len(data) > 0; runeIndex++ {
+			var c rune
+			sz := 1
+			if data[0] < utf8.RuneSelf {
+				c = rune(data[0])
+			} else {
+				c, sz = utf8.DecodeRune(data)
+			}
+			data = data[sz:]
+			runeGram[0], runeGram[1], runeGram[2] = runeGram[1], runeGram[2], c
+			if runeIndex < 2 {
+				continue
+			}
+			newOff := endRune + runeIndex - 2
+			var i uint32
+			if runeGram[0] < utf8.RuneSelf && runeGram[1] < utf8.RuneSelf && runeGram[2] < utf8.RuneSelf {
+				i = s.asciiLists[asciiNgramIndex(byte(runeGram[0]), byte(runeGram[1]), byte(runeGram[2]))] - 1
+			} else {
+				i = s.otherLists[runesToNGram(runeGram)]
+			}
+			delta := newOff - last[i]
+			if delta < 0x80 {
+				buf[pos[i]] = byte(delta)
+				pos[i]++
+			} else {
+				pos[i] += uint32(binary.PutUvarint(buf[pos[i]:], uint64(delta)))
+			}
+			last[i] = newOff
+		}
+		endRune += runeIndex
+	}
+
+	return sorted, nil
+}
+
+// index returns the index in s.lists of ng, which the builder has seen.
+func (s *postingsBuilder) index(ng ngram) uint32 {
+	if r := ngramToRunes(ng); r[0] < utf8.RuneSelf && r[1] < utf8.RuneSelf && r[2] < utf8.RuneSelf {
+		return s.asciiLists[asciiNgramIndex(byte(r[0]), byte(r[1]), byte(r[2]))] - 1
+	}
+	return s.otherLists[ng]
 }
 
 // ShardBuilder builds a single index shard.
@@ -297,6 +343,10 @@ type ShardBuilder struct {
 
 	contentPostings *postingsBuilder
 	namePostings    *postingsBuilder
+
+	// scratchDir is where Write keeps the encoded posting lists of the
+	// shard's contents until it writes them, if set.
+	scratchDir string
 
 	// root repositories
 	repoList []zoekt.Repository
@@ -374,7 +424,7 @@ func (b *ShardBuilder) NumFiles() int {
 // NewShardBuilder creates a fresh ShardBuilder. The passed in
 // Repository contains repo metadata, and may be set to nil.
 func NewShardBuilder(r *zoekt.Repository) (*ShardBuilder, error) {
-	b := newShardBuilder(0)
+	b := newShardBuilder()
 
 	if r == nil {
 		r = &zoekt.Repository{}
@@ -386,18 +436,9 @@ func NewShardBuilder(r *zoekt.Repository) (*ShardBuilder, error) {
 	return b, nil
 }
 
-const defaultShardMax = 100 << 20 // 100 MB, matches Options.ShardMax default
-
 // newShardBuilder creates a ShardBuilder with fresh postingsBuilders.
-// shardMax is the maximum shard content size in bytes (0 uses defaultShardMax).
-func newShardBuilder(shardMax int) *ShardBuilder {
-	if shardMax <= 0 {
-		shardMax = defaultShardMax
-	}
-	return newShardBuilderWithPostings(
-		newPostingsBuilder(shardMax),
-		newPostingsBuilder(shardMax),
-	)
+func newShardBuilder() *ShardBuilder {
+	return newShardBuilderWithPostings(newPostingsBuilder(), newPostingsBuilder())
 }
 
 func newShardBuilderWithPostings(content, name *postingsBuilder) *ShardBuilder {

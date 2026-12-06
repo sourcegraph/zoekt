@@ -17,16 +17,15 @@ package index
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"slices"
 	"sort"
 	"time"
 
 	"github.com/sourcegraph/zoekt"
+	"github.com/sourcegraph/zoekt/internal/scratch"
 
 	"github.com/RoaringBitmap/roaring/v2"
 )
@@ -78,40 +77,39 @@ func writeUint32Bitmap(w *writer, dat []uint32) {
 	rb.WriteTo(w)
 }
 
-func writePostings(w *writer, s *postingsBuilder, ngramText *simpleSection,
+// writePostings writes the ngrams and posting lists of strs, which s
+// collected. The lists are encoded into a buffer in scratchDir, if set, so
+// that its pages count as page cache rather than heap; see scratch.New.
+func writePostings(w *writer, s *postingsBuilder, strs []*searchableString, scratchDir string, ngramText *simpleSection,
 	charOffsets *simpleSection, postings *compoundSection, endRunes *simpleSection,
-) {
-	// Collect ngrams from both the ASCII direct-indexed array and the
-	// non-ASCII map, then sort by ngram value.
-	type ngramPosting struct {
-		ng ngram
-		pl *postingList
+) error {
+	var size int
+	for _, l := range s.lists {
+		size += int(l.size)
 	}
-	all := make([]ngramPosting, 0, len(s.asciiPopulated)+len(s.postings))
-	for _, idx := range s.asciiPopulated {
-		pl := s.asciiPostings[idx]
-		if len(pl.data) > 0 {
-			all = append(all, ngramPosting{asciiIndexToNgram(idx), pl})
-		}
+	buf, err := scratch.New(scratchDir, size)
+	if err != nil {
+		return fmt.Errorf("allocating postings buffer: %w", err)
 	}
-	for k, pl := range s.postings {
-		if len(pl.data) > 0 {
-			all = append(all, ngramPosting{k, pl})
-		}
+	defer buf.Close()
+	lists, err := s.encode(strs, buf.Bytes)
+	if err != nil {
+		return err
 	}
-	slices.SortFunc(all, func(a, b ngramPosting) int { return cmp.Compare(a.ng, b.ng) })
 
 	ngramText.start(w)
-	for _, np := range all {
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(np.ng))
-		w.Write(buf[:])
+	for _, l := range lists {
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(l.ng))
+		w.Write(b[:])
 	}
 	ngramText.end(w)
 
 	postings.start(w)
-	for _, np := range all {
-		postings.addItem(w, np.pl.data)
+	var start uint32
+	for _, l := range lists {
+		postings.addItem(w, buf.Bytes[start:start+l.size])
+		start += l.size
 	}
 	postings.end(w)
 
@@ -122,6 +120,7 @@ func writePostings(w *writer, s *postingsBuilder, ngramText *simpleSection,
 	endRunes.start(w)
 	w.Write(toSizedDeltas(s.endRunes))
 	endRunes.end(w)
+	return nil
 }
 
 func (b *ShardBuilder) Write(out io.Writer) error {
@@ -164,12 +163,16 @@ func (b *ShardBuilder) Write(out io.Writer) error {
 	}
 	toc.fileSections.end(w)
 
-	writePostings(w, b.contentPostings, &toc.ngramText, &toc.runeOffsets, &toc.postings, &toc.fileEndRunes)
+	if err := writePostings(w, b.contentPostings, b.contentStrings, b.scratchDir, &toc.ngramText, &toc.runeOffsets, &toc.postings, &toc.fileEndRunes); err != nil {
+		return err
+	}
 
 	// names.
 	toc.fileNames.writeStrings(w, b.nameStrings)
 
-	writePostings(w, b.namePostings, &toc.nameNgramText, &toc.nameRuneOffsets, &toc.namePostings, &toc.nameEndRunes)
+	if err := writePostings(w, b.namePostings, b.nameStrings, "", &toc.nameNgramText, &toc.nameRuneOffsets, &toc.namePostings, &toc.nameEndRunes); err != nil {
+		return err
+	}
 
 	toc.subRepos.start(w)
 	w.Write(toSizedDeltas(b.subRepos))

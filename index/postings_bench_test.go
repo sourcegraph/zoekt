@@ -89,7 +89,7 @@ func BenchmarkPostings_NewSearchableString(b *testing.B) {
 		b.Run(fmt.Sprintf("files=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				pb := newPostingsBuilder(defaultShardMax)
+				pb := newPostingsBuilder()
 				for _, data := range files {
 					_, _, _ = pb.newSearchableString(data, nil)
 				}
@@ -109,7 +109,7 @@ func BenchmarkPostings_Reuse(b *testing.B) {
 	b.Logf("loaded %d files, %.1f MB", len(allFiles), float64(size)/(1<<20))
 
 	// Warm up the builder so it has allocated map entries and slices.
-	pb := newPostingsBuilder(defaultShardMax)
+	pb := newPostingsBuilder()
 	for _, data := range allFiles {
 		_, _, _ = pb.newSearchableString(data, nil)
 	}
@@ -131,11 +131,13 @@ func BenchmarkPostings_WritePostings(b *testing.B) {
 	dir := requireBenchRepo(b)
 	allFiles := loadRepoFiles(b, dir, 50_000)
 
-	pb := newPostingsBuilder(defaultShardMax)
+	pb := newPostingsBuilder()
+	var strs []*searchableString
 	for _, data := range allFiles {
-		_, _, _ = pb.newSearchableString(data, nil)
+		str, _, _ := pb.newSearchableString(data, nil)
+		strs = append(strs, str)
 	}
-	b.Logf("built %d unique ngrams from %d files, %.1f MB", len(pb.postings), len(allFiles), float64(totalSize(allFiles))/(1<<20))
+	b.Logf("built %d unique ngrams from %d files, %.1f MB", len(pb.lists), len(allFiles), float64(totalSize(allFiles))/(1<<20))
 
 	buf := &bytes.Buffer{}
 	b.ResetTimer()
@@ -145,6 +147,6 @@ func BenchmarkPostings_WritePostings(b *testing.B) {
 		w := &writer{w: buf}
 		var ngramText, charOffsets, endRunes simpleSection
 		var postings compoundSection
-		writePostings(w, pb, &ngramText, &charOffsets, &postings, &endRunes)
+		writePostings(w, pb, strs, "", &ngramText, &charOffsets, &postings, &endRunes)
 	}
 }

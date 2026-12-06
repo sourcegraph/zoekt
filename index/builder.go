@@ -1226,7 +1226,7 @@ func (b *Builder) getPostingsBuilder() *postingsBuilder {
 		pb.reset()
 		return pb
 	}
-	return newPostingsBuilder(b.opts.ShardMax)
+	return newPostingsBuilder()
 }
 
 // returnPostingsBuilders returns both postings builders from sb to the
@@ -1252,6 +1252,7 @@ func (b *Builder) newShardBuilder() (*ShardBuilder, error) {
 	content := b.getPostingsBuilder()
 	name := b.getPostingsBuilder()
 	shardBuilder := newShardBuilderWithPostings(content, name)
+	shardBuilder.scratchDir = b.opts.IndexDir
 	if err := shardBuilder.setRepository(&desc); err != nil {
 		return nil, err
 	}

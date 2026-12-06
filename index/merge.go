@@ -105,7 +105,7 @@ func merge(ds ...*indexData) (*ShardBuilder, error) {
 		return ds[i].repoMetaData[0].GetPriority() > ds[j].repoMetaData[0].GetPriority()
 	})
 
-	sb := newShardBuilder(0)
+	sb := newShardBuilder()
 	sb.indexFormatVersion = NextIndexFormatVersion
 
 	for _, d := range ds {
@@ -255,7 +255,7 @@ func explode(dstDir string, f IndexFile, ibFuncs ...shardBuilderFunc) (map[strin
 				}
 			}
 
-			sb = newShardBuilder(0)
+			sb = newShardBuilder()
 			sb.indexFormatVersion = IndexFormatVersion
 			repo := d.repoMetaWithTombstones(repoID)
 			if err := sb.setRepository(&repo); err != nil {

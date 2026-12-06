@@ -259,7 +259,7 @@ func TestExplodeEmptyShard(t *testing.T) {
 	dir := t.TempDir()
 
 	// Build a compound shard that contains no repositories.
-	sb := newShardBuilder(0)
+	sb := newShardBuilder()
 	sb.indexFormatVersion = NextIndexFormatVersion
 	path := filepath.Join(dir, fmt.Sprintf("compound-empty_v%d.00000.zoekt", NextIndexFormatVersion))
 	if err := builderWriteAll(path, sb); err != nil {
