@@ -733,6 +733,11 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 	// Preparing the build can consume substantial memory, so check usage before starting to index.
 	builder.CheckMemoryUsage()
 
+	// Shard builds read the contents of the files they index until Finish
+	// or Abort returns, so release them after.
+	slab := newContentSlab(opts.BuildOptions.IndexDir, 64<<20)
+	defer slab.Close()
+
 	// Only Finish after all input has been read. On an input error, discard
 	// staged shards instead of publishing an incomplete repository.
 	defer builder.Abort()
@@ -809,7 +814,7 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 			return false, fmt.Errorf("newCatfileReader: %w", err)
 		}
 
-		if err := indexCatfileBlobs(ctx, cr, mainRepoKeys, repos, opts, builder); err != nil {
+		if err := indexCatfileBlobs(ctx, cr, mainRepoKeys, repos, opts, builder, slab); err != nil {
 			return false, err
 		}
 	}
@@ -840,10 +845,9 @@ func indexGitRepo(ctx context.Context, opts Options, config gitIndexConfig) (boo
 // builder. Large blobs are skipped without reading content into memory.
 // keys must correspond 1:1 (in order) with the ids passed to newCatfileReader.
 // The reader is always closed when this function returns.
-func indexCatfileBlobs(ctx context.Context, cr *catfileReader, keys []fileKey, repos map[fileKey]BlobLocation, opts Options, builder *index.Builder) error {
+func indexCatfileBlobs(ctx context.Context, cr *catfileReader, keys []fileKey, repos map[fileKey]BlobLocation, opts Options, builder *index.Builder, slab *contentSlab) error {
 	defer cr.Close()
 
-	slab := newContentSlab(16 << 20) // 16 MB per slab
 	missingFiles := 0
 
 	for idx, key := range keys {
@@ -874,7 +878,10 @@ func indexCatfileBlobs(ctx context.Context, cr *catfileReader, keys []fileKey, r
 				// Skip without reading content into memory.
 				doc = skippedDoc(key, branches, index.SkipReasonTooLarge)
 			} else {
-				content := slab.alloc(size)
+				content, err := slab.alloc(size)
+				if err != nil {
+					return fmt.Errorf("allocating content of %s: %w", keyFullPath, err)
+				}
 				if _, err := io.ReadFull(cr, content); err != nil {
 					return fmt.Errorf("read blob %s: %w", keyFullPath, err)
 				}
