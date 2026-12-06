@@ -262,6 +262,10 @@ type Builder struct {
 	opts     Options
 	throttle chan int
 
+	// parsers holds a slot for each symbol parser running for any of the
+	// shards being built, at most Parallelism.
+	parsers chan struct{}
+
 	nextShardNum int
 	todo         []*Document
 	docChecker   DocChecker
@@ -623,6 +627,7 @@ func NewBuilder(opts Options) (*Builder, error) {
 	b := &Builder{
 		opts:           opts,
 		throttle:       make(chan int, opts.Parallelism),
+		parsers:        make(chan struct{}, opts.Parallelism),
 		finishedShards: map[string]string{},
 		canceled:       make(chan struct{}),
 	}
@@ -1148,7 +1153,7 @@ func (b *Builder) buildShard(todo []*Document, nextShardNum int) (*finishedShard
 		return nil, errBuildCanceled
 	}
 	if !b.opts.DisableCTags && (b.opts.CTagsPath != "" || b.opts.ScipCTagsPath != "") {
-		err := parseSymbols(todo, b.opts.LanguageMap, b.parserBins, b.isCanceled)
+		err := parseSymbols(todo, b.opts.LanguageMap, b.parserBins, b.parsers, b.isCanceled)
 		if errors.Is(err, errBuildCanceled) || b.opts.CTagsMustSucceed && err != nil {
 			return nil, err
 		}

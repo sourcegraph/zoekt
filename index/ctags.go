@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sourcegraph/zoekt"
@@ -28,59 +29,91 @@ import (
 	"github.com/sourcegraph/zoekt/languages"
 )
 
-func parseSymbols(todo []*Document, languageMap ctags.LanguageMap, parserBins ctags.ParserBinMap, canceled func() bool) error {
-	monitor := newMonitor()
+// parseSymbols parses the symbols of the documents in todo. It runs a ctags
+// parser in each of up to cap(parsers) workers, each holding a slot in
+// parsers while it runs, so that shards built at the same time share the
+// parsers instead of each running its own. Parsing a shard's documents in
+// parallel, rather than parsing shards in parallel, finishes each shard
+// sooner, so fewer shards are held in memory at a time.
+func parseSymbols(todo []*Document, languageMap ctags.LanguageMap, parserBins ctags.ParserBinMap, parsers chan struct{}, canceled func() bool) error {
+	workers := max(min(cap(parsers), len(todo)), 1)
+	monitor := newMonitor(workers)
 	defer monitor.Stop()
 
-	var tagsToSections tagsToSections
-
-	parser := ctags.NewCTagsParser(parserBins)
-	defer parser.Close()
-
-	for _, doc := range todo {
-		if canceled() {
-			return errBuildCanceled
-		}
-		if len(doc.Content) == 0 || doc.Symbols != nil {
-			continue
-		}
-
-		parserType := languageMap[languages.NormalizeLanguage(doc.Language)]
-		if parserType == ctags.NoCTags {
-			continue
-		}
-
-		// If the parser type is unknown, default to universal-ctags
-		if parserType == ctags.UnknownCTags {
-			parserType = ctags.UniversalCTags
-		}
-
-		monitor.BeginParsing(doc)
-		es, err := parser.Parse(doc.Name, doc.Content, parserType)
-		monitor.EndParsing(es, parserType, err)
-
-		if err != nil {
-			var timeoutErr *ctags.ParseTimeoutError
-			if errors.As(err, &timeoutErr) {
-				// Symbol extraction is best effort. A timeout only means this file
-				// has no symbol metadata, so continue indexing the remaining files.
-				continue
-			}
-			return err
-		}
-		if len(es) == 0 {
-			continue
-		}
-
-		symOffsets, symMetaData, err := tagsToSections.Convert(doc.Content, es)
-		if err != nil {
-			return fmt.Errorf("%s: %v", doc.Name, err)
-		}
-		doc.Symbols = symOffsets
-		doc.SymbolsMetaData = symMetaData
+	var (
+		next     atomic.Int64
+		failed   atomic.Bool
+		errOnce  sync.Once
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	fail := func(err error) {
+		errOnce.Do(func() { firstErr = err })
+		failed.Store(true)
 	}
+	for worker := range workers {
+		wg.Go(func() {
+			parsers <- struct{}{}
+			defer func() { <-parsers }()
 
-	return nil
+			var tagsToSections tagsToSections
+			parser := ctags.NewCTagsParser(parserBins)
+			defer parser.Close()
+
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(todo) || failed.Load() {
+					return
+				}
+				if canceled() {
+					fail(errBuildCanceled)
+					return
+				}
+				doc := todo[i]
+				if len(doc.Content) == 0 || doc.Symbols != nil {
+					continue
+				}
+
+				parserType := languageMap[languages.NormalizeLanguage(doc.Language)]
+				if parserType == ctags.NoCTags {
+					continue
+				}
+
+				// If the parser type is unknown, default to universal-ctags
+				if parserType == ctags.UnknownCTags {
+					parserType = ctags.UniversalCTags
+				}
+
+				monitor.BeginParsing(worker, doc)
+				es, err := parser.Parse(doc.Name, doc.Content, parserType)
+				monitor.EndParsing(worker, es, parserType, err)
+
+				if err != nil {
+					var timeoutErr *ctags.ParseTimeoutError
+					if errors.As(err, &timeoutErr) {
+						// Symbol extraction is best effort. A timeout only means this file
+						// has no symbol metadata, so continue indexing the remaining files.
+						continue
+					}
+					fail(err)
+					return
+				}
+				if len(es) == 0 {
+					continue
+				}
+
+				symOffsets, symMetaData, err := tagsToSections.Convert(doc.Content, es)
+				if err != nil {
+					fail(fmt.Errorf("%s: %v", doc.Name, err))
+					return
+				}
+				doc.Symbols = symOffsets
+				doc.SymbolsMetaData = symMetaData
+			}
+		})
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // overlaps finds the proper position to insert a zoekt.DocumentSection with
@@ -212,66 +245,60 @@ const monitorReportStatus = time.Minute
 type monitor struct {
 	mu sync.Mutex
 
-	lastUpdate time.Time
-
 	start        time.Time
 	totalSize    int
 	totalSymbols int
 
-	currentDocName       string
-	currentDocSize       int
-	currentDocStart      time.Time
-	currentDocStuckCount int
+	// parsing is the document each worker is parsing; a worker parsing
+	// none has an empty name.
+	parsing []parsingDocument
 
 	done chan struct{}
 }
 
-func newMonitor() *monitor {
-	start := time.Now()
+type parsingDocument struct {
+	name       string
+	size       int
+	start      time.Time
+	stuckCount int
+}
+
+func newMonitor(workers int) *monitor {
 	m := &monitor{
-		start:      start,
-		lastUpdate: start,
-		done:       make(chan struct{}),
+		start:   time.Now(),
+		parsing: make([]parsingDocument, workers),
+		done:    make(chan struct{}),
 	}
 	go m.run()
 	return m
 }
 
-func (m *monitor) BeginParsing(doc *Document) {
+func (m *monitor) BeginParsing(worker int, doc *Document) {
 	now := time.Now()
 	m.mu.Lock()
-	m.lastUpdate = now
-
-	// set current doc
-	m.currentDocName = doc.Name
-	m.currentDocSize = len(doc.Content)
-	m.currentDocStart = now
-
+	m.parsing[worker] = parsingDocument{name: doc.Name, size: len(doc.Content), start: now}
 	m.mu.Unlock()
 }
 
-func (m *monitor) EndParsing(entries []*ctags.Entry, parserType ctags.CTagsParserType, err error) {
+func (m *monitor) EndParsing(worker int, entries []*ctags.Entry, parserType ctags.CTagsParserType, err error) {
 	now := time.Now()
 	m.mu.Lock()
-	m.lastUpdate = now
+	p := m.parsing[worker]
 
 	// update aggregate stats
-	m.totalSize += m.currentDocSize
+	m.totalSize += p.size
 	m.totalSymbols += len(entries)
 
 	var timeoutErr *ctags.ParseTimeoutError
 	if errors.As(err, &timeoutErr) {
-		slog.Warn("skipping symbol analysis after timeout", "file", m.currentDocName, "parser", ctags.ParserToString(parserType), "duration", now.Sub(m.currentDocStart).Truncate(time.Second), "timeout", timeoutErr.Timeout, "size_bytes", m.currentDocSize)
-	} else if m.currentDocStuckCount > 0 {
+		slog.Warn("skipping symbol analysis after timeout", "file", p.name, "parser", ctags.ParserToString(parserType), "duration", now.Sub(p.start).Truncate(time.Second), "timeout", timeoutErr.Timeout, "size_bytes", p.size)
+	} else if p.stuckCount > 0 {
 		// Inform done if we warned about the current document.
-		slog.Info("symbol analysis for document is done", "file", m.currentDocName, "size_bytes", m.currentDocSize, "symbols", len(entries))
+		slog.Info("symbol analysis for document is done", "file", p.name, "size_bytes", p.size, "symbols", len(entries))
 	}
-	m.currentDocStuckCount = 0
 
 	// unset current document
-	m.currentDocName = ""
-	m.currentDocSize = 0
-	m.currentDocStart = time.Time{}
+	m.parsing[worker] = parsingDocument{}
 
 	m.mu.Unlock()
 }
@@ -299,11 +326,14 @@ func (m *monitor) run() {
 		case <-stuckTicker.C:
 			now := time.Now()
 			m.mu.Lock()
-			running := now.Sub(m.lastUpdate).Truncate(time.Second)
-			report := monitorReportStuck * (1 << m.currentDocStuckCount) // double the amount of time each time we report
-			if m.currentDocName != "" && running >= report {
-				m.currentDocStuckCount++
-				slog.Warn("symbol analysis for document is still running", "file", m.currentDocName, "size_bytes", m.currentDocSize, "duration", running)
+			for i := range m.parsing {
+				p := &m.parsing[i]
+				running := now.Sub(p.start).Truncate(time.Second)
+				report := monitorReportStuck * (1 << p.stuckCount) // double the amount of time each time we report
+				if p.name != "" && running >= report {
+					p.stuckCount++
+					slog.Warn("symbol analysis for document is still running", "file", p.name, "size_bytes", p.size, "duration", running)
+				}
 			}
 			m.mu.Unlock()
 
