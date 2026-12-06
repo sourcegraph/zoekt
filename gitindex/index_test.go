@@ -1468,7 +1468,10 @@ func TestIndexDeltaBasic(t *testing.T) {
 							})
 						}
 
-						for _, docs := range [][]index.Document{step.expectedDocuments, receivedDocuments} {
+						// The variant with a delta base runs the same steps in
+						// parallel, so sort a copy of the expected documents.
+						expectedDocuments := slices.Clone(step.expectedDocuments)
+						for _, docs := range [][]index.Document{expectedDocuments, receivedDocuments} {
 							sort.Slice(docs, func(i, j int) bool {
 								a, b := docs[i], docs[j]
 
@@ -1491,7 +1494,7 @@ func TestIndexDeltaBasic(t *testing.T) {
 							cmpopts.EquateEmpty(),
 						}
 
-						if diff := cmp.Diff(step.expectedDocuments, receivedDocuments, compareOptions...); diff != "" {
+						if diff := cmp.Diff(expectedDocuments, receivedDocuments, compareOptions...); diff != "" {
 							t.Errorf("diff in received documents (-want +got):%s\n:", diff)
 						}
 					})
