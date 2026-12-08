@@ -191,10 +191,11 @@ type noVisitMatchTree struct {
 
 type regexpMatchTree struct {
 	regexp *regexp.Regexp
+	custom *customRegexp
 
 	// hybridRegexp is a size-aware wrapper that dispatches to go-re2 for
 	// large file content when ZOEKT_RE2_THRESHOLD_BYTES is configured.
-	// For small inputs and filename matches, regexp is used directly.
+	// For small inputs and filename matches, custom/regexp is used directly.
 	hybridRegexp *hybridre2.Regexp
 
 	fileName bool
@@ -205,6 +206,7 @@ type regexpMatchTree struct {
 	// mutable
 	reEvaluated bool
 	found       []*candidateMatch
+	matchBuf    [][2]int
 
 	// nextDoc, prepare.
 	bruteForceMatchTree
@@ -228,15 +230,32 @@ func regexpPattern(s *query.Regexp) string {
 
 func newRegexpMatchTree(s *query.Regexp) (*regexpMatchTree, error) {
 	pattern := regexpPattern(s)
-	re, err := regexpCache.compile(pattern)
+	target := RegexpTargetContent
+	if s.FileName {
+		target = RegexpTargetFileName
+	}
+
+	custom, err := regexpCache.compileCustom(pattern, target)
 	if err != nil {
 		return nil, err
 	}
 
-	// hybridRegexp is only used for file content matching; skip the RE2
-	// compilation overhead for filename-only regexps.
+	var re *regexp.Regexp
 	var hr *hybridre2.Regexp
-	if !s.FileName {
+	if custom == nil {
+		re, err = regexpCache.compile(pattern)
+		if err != nil {
+			return nil, err
+		}
+		// hybridRegexp is only used for file content matching; skip the RE2
+		// compilation overhead for filename-only regexps.
+		if !s.FileName {
+			hr, err = regexpCache.compileHybrid(pattern)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else if !s.FileName && hybridre2.Enabled() {
 		hr, err = regexpCache.compileHybrid(pattern)
 		if err != nil {
 			return nil, err
@@ -244,6 +263,7 @@ func newRegexpMatchTree(s *query.Regexp) (*regexpMatchTree, error) {
 	}
 	return &regexpMatchTree{
 		regexp:       re,
+		custom:       custom,
 		hybridRegexp: hr,
 		fileName:     s.FileName,
 		term:         regexpTerm(s.Regexp),
@@ -256,13 +276,23 @@ func (d *indexData) newSymbolRegexpMatchTree(s *query.Regexp) (*symbolRegexpMatc
 		return nil, err
 	}
 
-	re, err := regexpCache.compile(regexpPattern(s))
+	pattern := regexpPattern(s)
+	custom, err := regexpCache.compileCustom(pattern, RegexpTargetSymbol)
 	if err != nil {
 		return nil, err
 	}
 
+	var re *regexp.Regexp
+	if custom == nil {
+		re, err = regexpCache.compile(pattern)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &symbolRegexpMatchTree{
 		regexp:    re,
+		custom:    custom,
 		all:       isRegexpAll(s.Regexp),
 		term:      regexpTerm(s.Regexp),
 		matchTree: prefilter,
@@ -315,6 +345,7 @@ func (t *branchQueryMatchTree) branchMask() uint64 {
 type symbolRegexpMatchTree struct {
 	matchTree
 	regexp *regexp.Regexp
+	custom *customRegexp
 	all    bool // skips regex match if .*
 
 	// term identifies this regexp in BM25 term frequencies.
@@ -344,20 +375,35 @@ func (t *symbolRegexpMatchTree) matches(cp *contentProvider, cost int, known map
 
 	found := t.found[:0]
 	for i, sec := range sections {
-		var idx []int
+		var start, end int
 		if t.all {
-			idx = []int{0, int(sec.End - sec.Start)}
+			start, end = 0, int(sec.End-sec.Start)
+		} else if t.custom != nil {
+			if t.custom.bounds != nil {
+				var ok bool
+				start, end, ok = t.custom.bounds.FindIndexBounds(content[sec.Start:sec.End])
+				if !ok {
+					continue
+				}
+			} else {
+				idx := t.custom.matcher.FindIndex(content[sec.Start:sec.End])
+				if idx == nil {
+					continue
+				}
+				start, end = idx[0], idx[1]
+			}
 		} else {
-			idx = t.regexp.FindIndex(content[sec.Start:sec.End])
+			idx := t.regexp.FindIndex(content[sec.Start:sec.End])
 			if idx == nil {
 				continue
 			}
+			start, end = idx[0], idx[1]
 		}
 
 		cm := &candidateMatch{
 			substrLowered: t.term,
-			byteOffset:    sec.Start + uint32(idx[0]),
-			byteMatchSz:   uint32(idx[1] - idx[0]),
+			byteOffset:    sec.Start + uint32(start),
+			byteMatchSz:   uint32(end - start),
 			symbol:        true,
 			symbolIdx:     uint32(i),
 		}
@@ -583,6 +629,9 @@ func (t *regexpMatchTree) String() string {
 	f := ""
 	if t.fileName {
 		f = "f"
+	}
+	if t.custom != nil {
+		return fmt.Sprintf("%sre(%s)", f, t.custom.matcher.String())
 	}
 	return fmt.Sprintf("%sre(%s)", f, t.regexp)
 }
@@ -870,26 +919,52 @@ func (t *regexpMatchTree) matches(cp *contentProvider, cost int, known map[match
 
 	cp.stats.RegexpsConsidered++
 	data := cp.data(t.fileName)
-	// For file content, use hybridRegexp which dispatches to go-re2 when
-	// len(data) >= ZOEKT_RE2_THRESHOLD_BYTES. For filename matching, use
-	// grafana/regexp directly: filenames are always short, so the cgo
-	// call overhead of go-re2 outweighs any benefit.
-	var idxs [][]int
-	if t.fileName {
-		idxs = t.regexp.FindAllIndex(data, -1)
-	} else {
-		idxs = t.hybridRegexp.FindAllIndex(data, -1)
-	}
 	found := t.found[:0]
-	for _, idx := range idxs {
-		cm := &candidateMatch{
-			substrLowered: t.term,
-			byteOffset:    uint32(idx[0]),
-			byteMatchSz:   uint32(idx[1] - idx[0]),
-			fileName:      t.fileName,
+	if !t.fileName && t.hybridRegexp != nil && hybridre2.Enabled() {
+		for _, idx := range t.hybridRegexp.FindAllIndex(data, -1) {
+			found = append(found, &candidateMatch{
+				substrLowered: t.term,
+				byteOffset:    uint32(idx[0]),
+				byteMatchSz:   uint32(idx[1] - idx[0]),
+				fileName:      t.fileName,
+			})
 		}
-
-		found = append(found, cm)
+	} else if t.custom != nil {
+		if t.custom.appender != nil {
+			t.matchBuf = t.custom.appender.AppendAllIndex(t.matchBuf[:0], data)
+			for _, span := range t.matchBuf {
+				found = append(found, &candidateMatch{
+					substrLowered: t.term,
+					byteOffset:    uint32(span[0]),
+					byteMatchSz:   uint32(span[1] - span[0]),
+					fileName:      t.fileName,
+				})
+			}
+		} else {
+			for _, idx := range t.custom.matcher.FindAllIndex(data, -1) {
+				found = append(found, &candidateMatch{
+					substrLowered: t.term,
+					byteOffset:    uint32(idx[0]),
+					byteMatchSz:   uint32(idx[1] - idx[0]),
+					fileName:      t.fileName,
+				})
+			}
+		}
+	} else {
+		var idxs [][]int
+		if t.fileName {
+			idxs = t.regexp.FindAllIndex(data, -1)
+		} else {
+			idxs = t.hybridRegexp.FindAllIndex(data, -1)
+		}
+		for _, idx := range idxs {
+			found = append(found, &candidateMatch{
+				substrLowered: t.term,
+				byteOffset:    uint32(idx[0]),
+				byteMatchSz:   uint32(idx[1] - idx[0]),
+				fileName:      t.fileName,
+			})
+		}
 	}
 	t.found = found
 	t.reEvaluated = true
