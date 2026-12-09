@@ -52,8 +52,8 @@ clone_at_commit "git@github.com:grpc/grpc-proto.git" "6956c0ef3b8c21efb44992edc8
 cd "$tmpdir"
 
 # prepare protos in a single directory
-cp -r "${git_clones_dir}/googleapis/google" .
-cp -r "${git_clones_dir}/grpc-proto/grpc" .
+cp -R "${git_clones_dir}/googleapis/google" .
+cp -R "${git_clones_dir}/grpc-proto/grpc" .
 cp "${git_clones_dir}/grpc-proto/grpc/service_config/service_config.proto" .
 
 # Generate JSON schemas from protos.

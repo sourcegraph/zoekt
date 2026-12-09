@@ -3,7 +3,7 @@
 set -ex
 
 # generate repo17.v17.0000.zoekt
-cp -r repo repo17
+cp -R repo repo17
 
 go run ../cmd/zoekt-index -disable_ctags repo17
 go run ../cmd/zoekt-merge-index merge repo17_v16.00000.zoekt
