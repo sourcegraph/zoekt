@@ -48,6 +48,7 @@ type ConfigEntry struct {
 	Exclude                string
 	GitLabURL              string
 	OnlyPublic             bool
+	Membership             bool
 	GerritApiURL           string
 	Topics                 []string
 	ExcludeTopics          []string
@@ -264,6 +265,9 @@ func executeMirror(cfg []ConfigEntry, repoDir string, pendingRepos chan<- string
 			}
 			if c.ExcludeUserRepos {
 				cmd.Args = append(cmd.Args, "-exclude_user")
+			}
+			if c.Membership {
+				cmd.Args = append(cmd.Args, "-membership")
 			}
 			if c.CredentialPath != "" {
 				cmd.Args = append(cmd.Args, "-token", c.CredentialPath)
