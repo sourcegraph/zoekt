@@ -58,16 +58,22 @@ func (s *Server) formatResults(result *zoekt.SearchResult, query string, localPr
 		}
 		return buf.String()
 	}
+	// templateRepo returns the repository whose templates apply to f.
+	templateRepo := func(f *zoekt.FileMatch) string {
+		if f.SubRepositoryName != "" {
+			return f.SubRepositoryName
+		}
+		return f.Repository
+	}
 	// getURL returns the link for f and whether it goes to the print page.
 	getURL := func(f *zoekt.FileMatch) (string, bool) {
 		// A subrepository's URL template takes paths relative to its root.
-		repo, filename := f.Repository, f.FileName
+		filename := f.FileName
 		if f.SubRepositoryName != "" {
-			repo = f.SubRepositoryName
 			filename = strings.TrimPrefix(f.FileName[len(f.SubRepositoryPath):], "/")
 		}
 
-		tpl := templateMap[repo]
+		tpl := templateMap[templateRepo(f)]
 		if localPrint || tpl == nil {
 			// The print page finds files by their indexed repository and full
 			// path, which for subrepository files are the superproject's.
@@ -125,7 +131,7 @@ func (s *Server) formatResults(result *zoekt.SearchResult, query string, localPr
 			// template says.
 			fragment := "#l" + strconv.Itoa(m.LineNumber)
 			if !printPage {
-				fragment = getFragment(f.Repository, m.LineNumber)
+				fragment = getFragment(templateRepo(&f), m.LineNumber)
 			}
 			if !strings.HasPrefix(fragment, "#") && !strings.HasPrefix(fragment, ";") {
 				// TODO - remove this is backward compatibility glue.

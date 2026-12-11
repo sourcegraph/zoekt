@@ -167,9 +167,10 @@ func TestPrintSubRepository(t *testing.T) {
 				Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "2222"}},
 			},
 			"tpl": {
-				Name:            "example.com/tpl",
-				FileURLTemplate: `{{ URLJoinPath "https://example.com/tpl/blob" .Version .Path }}`,
-				Branches:        []zoekt.RepositoryBranch{{Name: "main", Version: "3333"}},
+				Name:                 "example.com/tpl",
+				FileURLTemplate:      `{{ URLJoinPath "https://example.com/tpl/blob" .Version .Path }}`,
+				LineFragmentTemplate: "#{{.LineNumber}}",
+				Branches:             []zoekt.RepositoryBranch{{Name: "main", Version: "3333"}},
 			},
 		},
 	})
@@ -204,12 +205,14 @@ func TestPrintSubRepository(t *testing.T) {
 	// lib has no URL template, so its file links to the print page. That
 	// looks files up by the indexed repository and the full path, and names
 	// its lines #lN. A URL template still gets the subrepository's own path
-	// and version.
+	// and version, and its line links use the subrepository's line fragment
+	// template.
 	checkNeedles(t, ts, "/search?q=water", []string{
 		`href="https://example.com/super/blob/1111/top.txt#L1"`,
 		`href="print?b=main&amp;f=lib%2Ff.txt&amp;q=water&amp;r=super"`,
 		`href="print?b=main&amp;f=lib%2Ff.txt&amp;q=water&amp;r=super#l1"`,
 		`href="https://example.com/tpl/blob/3333/g.txt"`,
+		`href="https://example.com/tpl/blob/3333/g.txt#1"`,
 	})
 	checkNeedles(t, ts, "/print?b=main&f=lib%2Ff.txt&q=water&r=super", []string{
 		`id="l1"`,
