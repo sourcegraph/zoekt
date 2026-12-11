@@ -882,3 +882,23 @@ func TestSimplifyMeta(t *testing.T) {
 		t.Errorf("simplify(none): got %v, want Const(false)", got)
 	}
 }
+
+func TestSimplifyTopic(t *testing.T) {
+	d := compoundReposShard(t, "foo", "bar")
+	d.repoMetaData[0].RawConfig = map[string]string{"topics": "go,search"}
+	d.repoMetaData[1].RawConfig = map[string]string{"topics": "Go"}
+
+	all := &query.Topic{Topic: "go"}
+	some := &query.Topic{Topic: "search"}
+	none := &query.Topic{Topic: "rust"}
+
+	if got := d.simplify(all); !reflect.DeepEqual(got, &query.Const{Value: true}) {
+		t.Errorf("simplify(all): got %v, want Const(true)", got)
+	}
+	if got := d.simplify(some); got != some {
+		t.Errorf("simplify(some): got %v, want unchanged", got)
+	}
+	if got := d.simplify(none); !reflect.DeepEqual(got, &query.Const{Value: false}) {
+		t.Errorf("simplify(none): got %v, want Const(false)", got)
+	}
+}

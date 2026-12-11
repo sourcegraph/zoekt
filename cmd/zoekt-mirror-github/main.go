@@ -320,6 +320,10 @@ func cloneRepos(destDir string, repos []*github.Repository) error {
 			"zoekt.archived": marshalBool(r.Archived != nil && *r.Archived),
 			"zoekt.fork":     marshalBool(r.Fork != nil && *r.Fork),
 			"zoekt.public":   marshalBool(r.Private == nil || !*r.Private),
+
+			// An empty value unsets the key, so removed topics are removed
+			// from the index too.
+			"zoekt.topics": strings.Join(r.Topics, ","),
 		}
 		setOptionalIntConfig(config, "zoekt.github-stars", r.StargazersCount)
 		setOptionalIntConfig(config, "zoekt.github-watchers", r.WatchersCount)

@@ -1408,6 +1408,20 @@ func (d *indexData) newMatchTree(q query.Q) (matchTree, error) {
 			},
 		}, nil
 
+	case *query.Topic:
+		reposWant := make([]bool, len(d.repoMetaData))
+		for repoIdx := range d.repoMetaData {
+			reposWant[repoIdx] = d.repoMetaData[repoIdx].HasTopic(s.Topic)
+		}
+		return &docMatchTree{
+			reason:     "Topic",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
+			predicate: func(docID uint32) bool {
+				return reposWant[d.repos[docID]]
+			},
+		}, nil
+
 	case *query.RepoRegexp:
 		reposWant := make([]bool, len(d.repoMetaData))
 		for repoIdx, r := range d.repoMetaData {

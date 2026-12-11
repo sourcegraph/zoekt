@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"testing"
 
@@ -4787,6 +4788,90 @@ func BenchmarkScoreChunkMatches(b *testing.B) {
 			if len(sres.Files) == 0 {
 				b.Fatalf("want file index, got none")
 			}
+		}
+	})
+}
+
+func TestSearchTopic(t *testing.T) {
+	repos := []*zoekt.Repository{
+		{ID: 1, Name: "r1", RawConfig: map[string]string{"topics": "go,code-search"}},
+		{ID: 2, Name: "r2", RawConfig: map[string]string{"topics": "Rust"}},
+		{ID: 3, Name: "r3"},
+	}
+	var docs [][]Document
+	for _, repo := range repos {
+		docs = append(docs, []Document{{Name: "f", Content: []byte("needle in " + repo.Name + "\n")}})
+	}
+
+	cases := map[string][]string{
+		"topic:go needle":                          {"r1"},
+		"topic:GO needle":                          {"r1"},
+		"topic:rust needle":                        {"r2"},
+		"-topic:go needle":                         {"r2", "r3"},
+		"(topic:code-search or topic:rust) needle": {"r1", "r2"},
+		"topic:go topic:rust needle":               nil,
+		"topic:search needle":                      nil,
+	}
+
+	reposOf := func(t *testing.T, s zoekt.Searcher, q query.Q) []string {
+		t.Helper()
+		res, err := s.Search(context.Background(), q, &zoekt.SearchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, f := range res.Files {
+			got = append(got, f.Repository)
+		}
+		slices.Sort(got)
+		return got
+	}
+
+	t.Run("compound", func(t *testing.T) {
+		s := searcherForTest(t, testShardBuilderCompound(t, repos, docs))
+		defer s.Close()
+		for qs, want := range cases {
+			q, err := query.Parse(qs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := reposOf(t, s, q); !reflect.DeepEqual(got, want) {
+				t.Errorf("Search(%s): got repos %v, want %v", qs, got, want)
+			}
+
+			rl, err := s.List(context.Background(), q, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var listed []string
+			for _, r := range rl.Repos {
+				listed = append(listed, r.Repository.Name)
+			}
+			slices.Sort(listed)
+			if !reflect.DeepEqual(listed, want) {
+				t.Errorf("List(%s): got repos %v, want %v", qs, listed, want)
+			}
+		}
+	})
+
+	// A shard with one repository simplifies the topic to true or false.
+	t.Run("simple", func(t *testing.T) {
+		for i, repo := range repos {
+			s := searcherForTest(t, testShardBuilder(t, repo, docs[i]...))
+			for qs, wantAll := range cases {
+				q, err := query.Parse(qs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want []string
+				if slices.Contains(wantAll, repo.Name) {
+					want = []string{repo.Name}
+				}
+				if got := reposOf(t, s, q); !reflect.DeepEqual(got, want) {
+					t.Errorf("%s: Search(%s): got repos %v, want %v", repo.Name, qs, got, want)
+				}
+			}
+			s.Close()
 		}
 	})
 }
