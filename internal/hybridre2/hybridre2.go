@@ -138,6 +138,12 @@ func MustCompile(pattern string) *Regexp {
 	return re
 }
 
+// Enabled reports whether go-re2 is enabled by ZOEKT_RE2_THRESHOLD_BYTES in
+// this build.
+func Enabled() bool {
+	return threshold() >= 0
+}
+
 // useRE2 reports whether the RE2 engine should be used for an input of the
 // given length, based on the current threshold setting.
 func useRE2(inputLen int) bool {
