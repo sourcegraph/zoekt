@@ -270,7 +270,8 @@ func cloneRepos(destDir string, repos []*gitea.Repository) error {
 		}
 		dest, err := gitindex.CloneRepo(destDir, r.FullName, r.CloneURL, config)
 		if err != nil {
-			return err
+			log.Printf("cloneRepos: %s: %v", r.FullName, err)
+			continue
 		}
 		if dest != "" {
 			fmt.Println(dest)
