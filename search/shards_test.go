@@ -1735,11 +1735,12 @@ func TestDirectorySearcherOptionsIndexFileOpener(t *testing.T) {
 		if err := builder.Write(&contents); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(
-			filepath.Join(dir, name+".zoekt"),
-			contents.Bytes(),
-			0o600,
-		); err != nil {
+		// Publish a complete shard before the watcher opens it.
+		tmp := filepath.Join(dir, name+".tmp")
+		if err := os.WriteFile(tmp, contents.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, name+".zoekt")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1764,6 +1765,18 @@ func TestDirectorySearcherOptionsIndexFileOpener(t *testing.T) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int32(2), opens.Load(), "shard opens after watcher reload")
 	}, 10*time.Second, 10*time.Millisecond)
+
+	ss := searcher.(*readySearcher).ready
+	key := filepath.Join(dir, "initial.zoekt")
+	ss.mu.Lock()
+	faulted := ss.shards[key]
+	ss.mu.Unlock()
+	if err := ss.reloadShardByKey(key, faulted); err != nil {
+		t.Fatal(err)
+	}
+	if got := opens.Load(); got != 3 {
+		t.Fatalf("shard opens after repair = %d, want 3", got)
+	}
 }
 
 // countingSearcher records how many times the sharded searcher dispatched a
