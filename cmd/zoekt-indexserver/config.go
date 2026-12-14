@@ -38,6 +38,8 @@ type ConfigEntry struct {
 	GitilesURL             string
 	CGitURL                string
 	BitBucketServerURL     string
+	BitBucketWorkspace     string
+	BitBucketCloudProject  string
 	GiteaURL               string
 	GiteaUser              string
 	GiteaOrg               string
@@ -303,6 +305,24 @@ func executeMirror(cfg []ConfigEntry, repoDir string, pendingRepos chan<- string
 				cmd.Args = append(cmd.Args, "-delete")
 			}
 			cmd.Args = append(cmd.Args, c.GerritApiURL)
+		} else if c.BitBucketWorkspace != "" {
+			cmd = exec.Command("zoekt-mirror-bitbucket-cloud",
+				"-dest", repoDir, "-workspace", c.BitBucketWorkspace)
+			if c.BitBucketCloudProject != "" {
+				cmd.Args = append(cmd.Args, "-project", c.BitBucketCloudProject)
+			}
+			if c.Name != "" {
+				cmd.Args = append(cmd.Args, "-name", c.Name)
+			}
+			if c.Exclude != "" {
+				cmd.Args = append(cmd.Args, "-exclude", c.Exclude)
+			}
+			if c.CredentialPath != "" {
+				cmd.Args = append(cmd.Args, "-credentials", c.CredentialPath)
+			}
+			if !c.KeepDeleted {
+				cmd.Args = append(cmd.Args, "-delete")
+			}
 		} else if c.GiteaURL != "" {
 			cmd = exec.Command("zoekt-mirror-gitea", "-dest", repoDir)
 			if c.GiteaURL != "" {
