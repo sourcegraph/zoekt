@@ -109,32 +109,27 @@ func merge(ds ...*indexData) (*ShardBuilder, error) {
 	sb.indexFormatVersion = NextIndexFormatVersion
 
 	for _, d := range ds {
-		lastRepoID := -1
-		for docID := uint32(0); int(docID) < len(d.fileBranchMasks); docID++ {
-			repoID := int(d.repos[docID])
-
-			if d.repoMetaData[repoID].Tombstone {
-				continue
-			}
-
-			if repoID != lastRepoID {
-				if lastRepoID > repoID {
-					return nil, fmt.Errorf("non-contiguous repo ids in %s for document %d: old=%d current=%d", d.String(), docID, lastRepoID, repoID)
-				}
-				lastRepoID = repoID
-
-				// TODO we are losing empty repos on merging since we only get here if
-				// there is an associated document.
-
+		var docID uint32
+		for repoID := range d.repoMetaData {
+			// Register repositories even when they have no documents.
+			if !d.repoMetaData[repoID].Tombstone {
 				repo := d.repoMetaWithTombstones(repoID)
 				if err := sb.setRepository(&repo); err != nil {
 					return nil, err
 				}
 			}
 
-			if err := addDocument(d, sb, repoID, docID); err != nil {
-				return nil, err
+			for int(docID) < len(d.fileBranchMasks) && int(d.repos[docID]) == repoID {
+				if !d.repoMetaData[repoID].Tombstone {
+					if err := addDocument(d, sb, repoID, docID); err != nil {
+						return nil, err
+					}
+				}
+				docID++
 			}
+		}
+		if int(docID) != len(d.fileBranchMasks) {
+			return nil, fmt.Errorf("non-contiguous repo ids in %s for document %d", d.String(), docID)
 		}
 	}
 

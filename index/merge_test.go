@@ -2,16 +2,145 @@ package index
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/sourcegraph/zoekt"
+	"github.com/sourcegraph/zoekt/query"
 )
+
+func TestMergePreservesEmptyRepositories(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		compound   bool
+		empty      []bool
+		tombstones bool
+	}{
+		{name: "simple mixed", empty: []bool{true, false, true, false, true}},
+		{name: "simple all empty", empty: []bool{true, true}},
+		{name: "compound mixed", compound: true, empty: []bool{true, false, true, false, true}},
+		{name: "compound all empty", compound: true, empty: []bool{true, true}},
+		{name: "compound tombstones", compound: true, empty: []bool{true, false, true, false, true}, tombstones: true},
+		{name: "only empty survives tombstones", compound: true, empty: []bool{true, false, true}, tombstones: true},
+		{name: "all tombstoned", compound: true, empty: []bool{true, false}, tombstones: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var repos []*zoekt.Repository
+			var wantRepos []*zoekt.Repository
+			var docs [][]Document
+			var wantFiles []string
+			for i, empty := range tc.empty {
+				name := fmt.Sprintf("repo%d", i)
+				repos = append(repos, &zoekt.Repository{
+					ID: uint32(i + 1), Name: name,
+					Branches:   []zoekt.RepositoryBranch{{Name: "HEAD", Version: fmt.Sprintf("%040d", i)}},
+					Tombstone:  tc.tombstones && i < 2,
+					SubRepoMap: map[string]*zoekt.Repository{},
+				})
+				if !repos[i].Tombstone {
+					wantRepos = append(wantRepos, repos[i])
+				}
+				var documents []Document
+				if !empty {
+					documents = []Document{{Name: name + ".txt", Content: []byte("needle " + name), Branches: []string{"HEAD"}}}
+					if !repos[i].Tombstone {
+						wantFiles = append(wantFiles, name+"/"+name+".txt")
+					}
+				}
+				docs = append(docs, documents)
+			}
+			var inputs []IndexFile
+			addInput := func(b *ShardBuilder) {
+				t.Helper()
+				var buf bytes.Buffer
+				if err := b.Write(&buf); err != nil {
+					t.Fatal(err)
+				}
+				inputs = append(inputs, &memSeeker{buf.Bytes()})
+			}
+			if tc.compound {
+				addInput(testShardBuilderCompound(t, repos, docs))
+			} else {
+				for i, repo := range repos {
+					addInput(testShardBuilder(t, repo, docs[i]...))
+				}
+			}
+			// Merge again to exercise empty repositories in the resulting compound shard.
+			for round := range 2 {
+				path, _, err := Merge(t.TempDir(), inputs...)
+				if len(wantRepos) == 0 {
+					if err == nil || err.Error() != "merge: no repositories left to merge" {
+						t.Fatalf("Merge: got %v, want no repositories left to merge", err)
+					}
+					break
+				}
+				if err != nil {
+					t.Fatalf("round %d: Merge: %v", round, err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := &memSeeker{data}
+				got, _, err := ReadMetadata(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if diff := cmp.Diff(wantRepos, got, cmpopts.IgnoreUnexported(zoekt.Repository{})); diff != "" {
+					t.Fatalf("round %d metadata (-want +got):\n%s", round, diff)
+				}
+				s, err := NewSearcher(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				listed, err := s.List(context.Background(), &query.Const{Value: true}, nil)
+				if err != nil {
+					s.Close()
+					t.Fatal(err)
+				}
+				var listedRepos []*zoekt.Repository
+				for _, entry := range listed.Repos {
+					listedRepos = append(listedRepos, &entry.Repository)
+					wantDocuments := 0
+					if !tc.empty[entry.Repository.ID-1] {
+						wantDocuments = 1
+					}
+					if entry.Stats.Documents != wantDocuments {
+						t.Errorf("%s: documents = %d, want %d", entry.Repository.Name, entry.Stats.Documents, wantDocuments)
+					}
+				}
+				if diff := cmp.Diff(wantRepos, listedRepos, cmpopts.IgnoreUnexported(zoekt.Repository{})); diff != "" {
+					t.Errorf("listed repositories (-want +got):\n%s", diff)
+				}
+				result, err := s.Search(context.Background(), &query.Substring{Pattern: "needle"}, &zoekt.SearchOptions{})
+				s.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gotFiles []string
+				for _, f := range result.Files {
+					gotFiles = append(gotFiles, f.Repository+"/"+f.FileName)
+					if diff := cmp.Diff([]string{"HEAD"}, f.Branches); diff != "" {
+						t.Fatalf("search branches (-want +got):\n%s", diff)
+					}
+				}
+				slices.Sort(gotFiles)
+				if diff := cmp.Diff(wantFiles, gotFiles); diff != "" {
+					t.Fatalf("search results (-want +got):\n%s", diff)
+				}
+				inputs = []IndexFile{input}
+			}
+		})
+	}
+}
 
 func TestMergeExplodePreservesOverlappingFileRanks(t *testing.T) {
 	// The short generated test must follow the longer non-generated test.
