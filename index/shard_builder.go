@@ -414,13 +414,20 @@ func newShardBuilderWithPostings(content, name *postingsBuilder) *ShardBuilder {
 	}
 }
 
-func (b *ShardBuilder) setRepository(desc *zoekt.Repository) error {
+func validateShardRepository(desc *zoekt.Repository) error {
 	if err := verify(desc); err != nil {
 		return err
 	}
 
 	if len(desc.Branches) > 64 {
 		return fmt.Errorf("too many branches")
+	}
+	return nil
+}
+
+func (b *ShardBuilder) setRepository(desc *zoekt.Repository) error {
+	if err := validateShardRepository(desc); err != nil {
+		return err
 	}
 
 	repo := *desc

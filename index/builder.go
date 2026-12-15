@@ -650,7 +650,8 @@ func NewBuilder(opts Options) (*Builder, error) {
 		b.nextShardNum = len(shards) // shards are zero indexed, so len() provides the next number after the last one
 	}
 
-	if _, err := b.newShardBuilder(); err != nil {
+	// Validate repository options without allocating the first shard's postings.
+	if err := validateShardRepository(&opts.RepositoryDescription); err != nil {
 		return nil, err
 	}
 
