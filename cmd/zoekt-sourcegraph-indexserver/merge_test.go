@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha1"
 	"fmt"
 	"os"
@@ -16,6 +17,38 @@ import (
 	"github.com/sourcegraph/zoekt/internal/tenant/tenanttest"
 	"github.com/sourcegraph/zoekt/internal/testutil"
 )
+
+func TestPickCandidatesRepositoryLimit(t *testing.T) {
+	const limit = 1 << 16
+	shards := make([]candidate, limit+2)
+	for i := range shards {
+		shards[i] = candidate{path: fmt.Sprintf("shard-%d", i), sizeBytes: 1}
+	}
+	// The first batch reaches the repository limit before the byte target.
+	// The two remaining shards together reach the byte target on the next pass.
+	shards[limit].sizeBytes = limit
+	shards[limit+1].sizeBytes = limit
+	remaining := shards
+	for batch, want := range []int{limit, 2} {
+		got := pickCandidates(remaining, limit+1)
+		if len(got.shards) != want {
+			t.Fatalf("batch %d: got %d shards, want %d", batch, len(got.shards), want)
+		}
+		for i, shard := range got.shards {
+			if shard != remaining[i] {
+				t.Fatalf("batch %d shard %d: got %+v, want %+v", batch, i, shard, remaining[i])
+			}
+		}
+		remaining = remaining[want:]
+	}
+	if got := pickCandidates(remaining, limit+1); len(got.shards) != 0 {
+		t.Fatalf("got another batch after consuming every candidate: %+v", got)
+	}
+	// Preserve the existing policy of leaving an undersized final batch alone.
+	if got := pickCandidates(shards[:limit-1], limit+1); len(got.shards) != 0 {
+		t.Fatalf("selected %d shards below both limits", len(got.shards))
+	}
+}
 
 func TestHasMultipleShards(t *testing.T) {
 	dir := t.TempDir()
@@ -78,12 +111,12 @@ func TestDoNotDeleteSingleShards(t *testing.T) {
 
 func helperCallMerge(s ...string) *exec.Cmd {
 	cs := []string{"-test.run=TestCallMerge", "--"}
-	cs = append(cs, s...)
 	env := []string{
 		"GO_TEST_WANT_CALL_MERGE=1",
 	}
 	cmd := exec.Command(os.Args[0], cs...)
 	cmd.Env = append(env, os.Environ()...)
+	cmd.Stdin = defaultMergeCmd(s...).Stdin
 	return cmd
 }
 
@@ -91,16 +124,12 @@ func TestCallMerge(t *testing.T) {
 	if os.Getenv("GO_TEST_WANT_CALL_MERGE") != "1" {
 		return
 	}
-	defer os.Exit(0)
-
-	args := os.Args
-	for len(args) > 0 {
-		if args[0] == "--" {
-			args = args[1:]
-			break
-		}
-		args = args[1:]
+	var args []string
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		args = append(args, scanner.Text())
 	}
+	require.NoError(t, scanner.Err())
 
 	// We mock the merge process by deleting the input shards and creating an empty
 	// compound shard with a proper name.
@@ -118,6 +147,7 @@ func TestCallMerge(t *testing.T) {
 	// Just like zoekt-merge-index, we write the name of the compound shard to
 	// stdout.
 	_, _ = fmt.Fprint(os.Stdout, compoundShardName)
+	os.Exit(0)
 }
 
 func TestMerge(t *testing.T) {
@@ -134,7 +164,15 @@ func TestMerge(t *testing.T) {
 		targetSizeBytes int64
 		wantCompound    int
 		wantSimple      int
+		duplicateInputs bool
 	}{
+		{
+			name:            "multiple batches",
+			targetSizeBytes: 4 * 1024,
+			wantCompound:    3,
+			wantSimple:      0,
+			duplicateInputs: true,
+		},
 		{
 			name:            "3 shards",
 			targetSizeBytes: 6 * 1024,
@@ -184,6 +222,13 @@ func TestMerge(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testutil.CopyFiles(t, dir, m...)
+			if tc.duplicateInputs {
+				for _, path := range m {
+					data, err := os.ReadFile(path)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "copy-"+filepath.Base(path)), data, 0o600))
+				}
+			}
 
 			s := &Server{
 				IndexDir:  dir,
