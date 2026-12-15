@@ -229,27 +229,11 @@ func explode(dstDir string, f IndexFile, ibFuncs ...shardBuilderFunc) (map[strin
 		return builderWriteAll(shardNameTmp, ib)
 	}
 
-	var sb *ShardBuilder
-	lastRepoID := -1
-	for docID := uint32(0); int(docID) < len(d.fileBranchMasks); docID++ {
-		repoID := int(d.repos[docID])
-
-		if d.repoMetaData[repoID].Tombstone {
-			continue
-		}
-
-		if repoID != lastRepoID {
-			if lastRepoID > repoID {
-				return shardNames, fmt.Errorf("non-contiguous repo ids in %s for document %d: old=%d current=%d", d.String(), docID, lastRepoID, repoID)
-			}
-			lastRepoID = repoID
-
-			if sb != nil {
-				if err := writeShard(sb); err != nil {
-					return shardNames, err
-				}
-			}
-
+	var docID uint32
+	for repoID := range d.repoMetaData {
+		var sb *ShardBuilder
+		if !d.repoMetaData[repoID].Tombstone {
+			// Empty repositories need a simple shard too.
 			sb = newShardBuilder(0)
 			sb.indexFormatVersion = IndexFormatVersion
 			repo := d.repoMetaWithTombstones(repoID)
@@ -258,16 +242,23 @@ func explode(dstDir string, f IndexFile, ibFuncs ...shardBuilderFunc) (map[strin
 			}
 		}
 
-		err := addDocument(d, sb, repoID, docID)
-		if err != nil {
-			return shardNames, err
+		for int(docID) < len(d.fileBranchMasks) && int(d.repos[docID]) == repoID {
+			if sb != nil {
+				if err := addDocument(d, sb, repoID, docID); err != nil {
+					return shardNames, err
+				}
+			}
+			docID++
+		}
+
+		if sb != nil {
+			if err := writeShard(sb); err != nil {
+				return shardNames, err
+			}
 		}
 	}
-
-	if sb != nil {
-		if err := writeShard(sb); err != nil {
-			return shardNames, err
-		}
+	if int(docID) != len(d.fileBranchMasks) {
+		return shardNames, fmt.Errorf("non-contiguous repo ids in %s for document %d", d.String(), docID)
 	}
 
 	return shardNames, nil

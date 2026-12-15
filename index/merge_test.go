@@ -17,6 +17,81 @@ import (
 	"github.com/sourcegraph/zoekt/query"
 )
 
+func TestMergeRepositoryLimit(t *testing.T) {
+	// Leave one uint16 repository ID available for the second input shard.
+	empty := newShardBuilder(0)
+	empty.indexFormatVersion = NextIndexFormatVersion
+	for i := range (1 << 16) - 1 {
+		if err := empty.setRepository(&zoekt.Repository{
+			ID: uint32(i + 1), Name: fmt.Sprintf("empty-%d", i),
+			RawConfig: map[string]string{"priority": "100"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var prefix bytes.Buffer
+	if err := empty.Write(&prefix); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		tailRepos int
+		document  bool
+	}{
+		{name: "at limit", tailRepos: 1, document: true},
+		{name: "over limit with document", tailRepos: 2, document: true},
+		{name: "over limit without documents", tailRepos: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tail := newShardBuilder(0)
+			tail.indexFormatVersion = NextIndexFormatVersion
+			for i := range tc.tailRepos {
+				if err := tail.setRepository(&zoekt.Repository{
+					ID: uint32((1 << 16) + i), Name: fmt.Sprintf("tail-%d", i),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.document {
+				if err := tail.Add(Document{Name: "owned.txt", Content: []byte("needle")}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var suffix bytes.Buffer
+			if err := tail.Write(&suffix); err != nil {
+				t.Fatal(err)
+			}
+			path, _, err := Merge(t.TempDir(), &memSeeker{prefix.Bytes()}, &memSeeker{suffix.Bytes()})
+			if tc.tailRepos > 1 {
+				if err == nil || err.Error() != "too many repos in shard: max is 65536" {
+					t.Fatalf("Merge: got %v, want repository limit error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewSearcher(&memSeeker{data})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			result, err := s.Search(context.Background(), &query.Substring{Pattern: "needle"}, &zoekt.SearchOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Files) != 1 || result.Files[0].Repository != "tail-0" || result.Files[0].RepositoryID != 1<<16 {
+				t.Fatalf("document ownership at repository limit: got %+v", result.Files)
+			}
+		})
+	}
+}
+
 func TestMergePreservesEmptyRepositories(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -375,6 +450,111 @@ func TestExplode(t *testing.T) {
 
 	for _, s := range simpleShards {
 		checkSameShards(t, s, filepath.Join(tmpDir, filepath.Base(s)))
+	}
+}
+
+func TestMergeExplodePreservesEmptyRepositories(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		empty      []bool
+		tombstones bool
+	}{
+		{name: "mixed", empty: []bool{true, false, true, false, true}},
+		{name: "all empty", empty: []bool{true, true}},
+		{name: "tombstones", empty: []bool{true, false, true, false, true}, tombstones: true},
+		{name: "all tombstoned", empty: []bool{true, false}, tombstones: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var inputs []IndexFile
+			var repos []*zoekt.Repository
+			for i, empty := range tc.empty {
+				repo := &zoekt.Repository{
+					ID: uint32(i + 1), Name: fmt.Sprintf("repo%d", i),
+					Branches:   []zoekt.RepositoryBranch{{Name: "HEAD", Version: fmt.Sprintf("%040d", i)}},
+					SubRepoMap: map[string]*zoekt.Repository{},
+				}
+				var docs []Document
+				if !empty {
+					docs = []Document{{Name: "owned.txt", Content: []byte("needle"), Branches: []string{"HEAD"}}}
+				}
+				var buf bytes.Buffer
+				if err := testShardBuilder(t, repo, docs...).Write(&buf); err != nil {
+					t.Fatal(err)
+				}
+				inputs = append(inputs, &memSeeker{buf.Bytes()})
+				repos = append(repos, repo)
+			}
+			tmp, compound, err := Merge(dir, inputs...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, compound); err != nil {
+				t.Fatal(err)
+			}
+			// Tombstone both an empty and a nonempty repository after merging.
+			if tc.tombstones {
+				repos[0].Tombstone = true
+				repos[1].Tombstone = true
+				tmp, meta, err := JsonMarshalRepoMetaTemp(compound, repos)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(tmp, meta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := Explode(dir, compound); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(compound); !os.IsNotExist(err) {
+				t.Fatalf("compound was not removed: %v", err)
+			}
+			shards, err := filepath.Glob(filepath.Join(dir, "*.zoekt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotRepos []*zoekt.Repository
+			for _, shard := range shards {
+				data, err := os.ReadFile(shard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s, err := NewSearcher(&memSeeker{data})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				listed, err := s.List(context.Background(), &query.Const{Value: true}, nil)
+				if err != nil || len(listed.Repos) != 1 {
+					t.Fatalf("expected one listed repository in %s: %v, %v", shard, listed, err)
+				}
+				repo := listed.Repos[0].Repository
+				gotRepos = append(gotRepos, &repo)
+				wantDocuments := 0
+				if !tc.empty[repo.ID-1] {
+					wantDocuments = 1
+				}
+				result, err := s.Search(context.Background(), &query.Substring{Pattern: "needle"}, &zoekt.SearchOptions{})
+				if err != nil || len(result.Files) != wantDocuments || listed.Repos[0].Stats.Documents != wantDocuments {
+					t.Fatalf("%s: expected %d documents, got list=%+v search=%+v err=%v", repo.Name, wantDocuments, listed, result, err)
+				}
+				for _, file := range result.Files {
+					if file.Repository != repo.Name || file.RepositoryID != repo.ID || file.FileName != "owned.txt" || !slices.Equal(file.Branches, []string{"HEAD"}) {
+						t.Fatalf("incorrect document ownership or branches: %+v", file)
+					}
+				}
+			}
+			var wantRepos []*zoekt.Repository
+			for _, repo := range repos {
+				if !repo.Tombstone {
+					wantRepos = append(wantRepos, repo)
+				}
+			}
+			if diff := cmp.Diff(wantRepos, gotRepos, cmpopts.IgnoreUnexported(zoekt.Repository{})); diff != "" {
+				t.Fatalf("exploded repositories (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
