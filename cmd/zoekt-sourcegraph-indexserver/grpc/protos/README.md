@@ -9,3 +9,4 @@ To generate the Go code, run this script from the repository root:
 ```
 
 Note: this script will regenerate all protos in the project, not just the ones in this directory.
+Hello world 7
