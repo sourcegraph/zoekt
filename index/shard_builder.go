@@ -386,6 +386,10 @@ func NewShardBuilder(r *zoekt.Repository) (*ShardBuilder, error) {
 	return b, nil
 }
 
+// MaxRepositoriesPerShard is the repository limit imposed by uint16 document
+// repository IDs. Repositories without documents also count toward this limit.
+const MaxRepositoriesPerShard = 1 << 16
+
 const defaultShardMax = 100 << 20 // 100 MB, matches Options.ShardMax default
 
 // newShardBuilder creates a ShardBuilder with fresh postingsBuilders.
@@ -421,6 +425,10 @@ func (b *ShardBuilder) setRepository(desc *zoekt.Repository) error {
 
 	if len(desc.Branches) > 64 {
 		return fmt.Errorf("too many branches")
+	}
+
+	if len(b.repoList) >= MaxRepositoriesPerShard {
+		return fmt.Errorf("too many repos in shard: max is %d", MaxRepositoriesPerShard)
 	}
 
 	repo := *desc
@@ -600,10 +608,6 @@ func (b *ShardBuilder) Add(doc Document) error {
 			return fmt.Errorf("no branch found for %s", br)
 		}
 		mask |= m
-	}
-
-	if repoIdx > 1<<16 {
-		return fmt.Errorf("too many repos in shard: max is %d", 1<<16)
 	}
 
 	b.subRepos = append(b.subRepos, subRepoIdx)

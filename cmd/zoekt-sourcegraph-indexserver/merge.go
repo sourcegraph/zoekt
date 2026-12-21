@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/grafana/regexp"
@@ -34,7 +35,8 @@ func pickCandidates(shards []candidate, targetSizeBytes int64) compound {
 	c := compound{}
 	for _, shard := range shards {
 		c.add(shard)
-		if c.size >= targetSizeBytes {
+		// loadCandidates excludes compound shards, so each shard has one repo.
+		if c.size >= targetSizeBytes || len(c.shards) >= index.MaxRepositoriesPerShard {
 			return c
 		}
 	}
@@ -44,8 +46,9 @@ func pickCandidates(shards []candidate, targetSizeBytes int64) compound {
 var mergeRunning atomic.Bool
 
 func defaultMergeCmd(args ...string) *exec.Cmd {
-	cmd := exec.Command("zoekt-merge-index", "merge")
-	cmd.Args = append(cmd.Args, args...)
+	// A repository-limited batch can exceed the OS command-line size limit.
+	cmd := exec.Command("zoekt-merge-index", "merge", "-")
+	cmd.Stdin = strings.NewReader(strings.Join(args, "\n"))
 	return cmd
 }
 
@@ -186,7 +189,8 @@ type mergeOpts struct {
 	// degraded search performance.
 	targetSizeBytes int64
 
-	// compound shards smaller than minSizeBytes will be deleted by vacuum.
+	// Vacuum explodes shards below both minSizeBytes and the corresponding
+	// minSizeBytes/targetSizeBytes fraction of the repository limit.
 	minSizeBytes int64
 
 	// vacuumInterval is how often indexserver scans compound shards to remove

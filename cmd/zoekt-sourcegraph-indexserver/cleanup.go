@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -492,9 +493,9 @@ var metricNumberCompoundShards = promauto.NewGauge(prometheus.GaugeOpts{
 	Help: "The number of compound shards.",
 })
 
-// vacuum removes tombstoned repos from compound shards and removes compound
-// shards if they shrink below minSizeBytes. Vacuum locks the index directory for
-// each compound shard it vacuums.
+// vacuum removes tombstoned repos from compound shards and explodes compound
+// shards below both the byte and repository minimums. Vacuum locks the index
+// directory for each compound shard it vacuums.
 func (s *Server) vacuum() {
 	metricVacuumRunning.Set(1)
 	defer metricVacuumRunning.Set(0)
@@ -514,35 +515,41 @@ func (s *Server) vacuum() {
 		}
 
 		path := filepath.Join(s.IndexDir, fn)
-		info, err := os.Stat(path)
-		if err != nil {
-			slog.Error("vacuum stat failed", "error", err)
-			continue
-		}
-
-		if info.Size() < s.mergeOpts.minSizeBytes {
-			cmd := exec.Command("zoekt-merge-index", "explode", path)
-
-			var b []byte
-			s.muIndexDir.Global(func() {
-				b, err = cmd.CombinedOutput()
-			})
-
-			if err != nil {
-				slog.Error("failed to explode compound shard", "shard", path, "output", string(b), "error", err)
-			} else {
-				slog.Info("exploded compound shard", "shard", path)
-			}
-			continue
-		}
-
 		s.muIndexDir.Global(func() {
-			_, err = removeTombstones(path)
-		})
+			info, err := os.Stat(path)
+			if err != nil {
+				slog.Error("vacuum stat failed", "error", err)
+				return
+			}
 
-		if err != nil {
-			slog.Error("failed to remove tombstones", "shard", path, "error", err)
-		}
+			explode := info.Size() < s.mergeOpts.minSizeBytes
+			if explode && s.mergeOpts.targetSizeBytes > 0 {
+				repos, _, err := index.ReadMetadataPathAlive(path)
+				if err != nil && !errors.Is(err, index.ErrEmptyShard) {
+					slog.Error("vacuum metadata failed", "shard", path, "error", err)
+					return
+				}
+				// Apply the same min/target ratio to repository counts, so a
+				// count-limited shard can lose some repos without being exploded.
+				explode = float64(len(repos))/float64(index.MaxRepositoriesPerShard) <
+					float64(s.mergeOpts.minSizeBytes)/float64(s.mergeOpts.targetSizeBytes)
+			}
+			if explode {
+				cmd := exec.Command("zoekt-merge-index", "explode", path)
+				b, err := cmd.CombinedOutput()
+				if err != nil {
+					slog.Error("failed to explode compound shard", "shard", path, "output", string(b), "error", err)
+				} else {
+					slog.Info("exploded compound shard", "shard", path)
+				}
+				return
+			}
+
+			_, err = removeTombstones(path)
+			if err != nil {
+				slog.Error("failed to remove tombstones", "shard", path, "error", err)
+			}
+		})
 	}
 }
 

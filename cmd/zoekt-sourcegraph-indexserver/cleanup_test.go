@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/shardtest"
 )
 
 func TestCleanupScheduler(t *testing.T) {
@@ -343,6 +345,106 @@ func TestCleanupRemovesOrphanMetadata(t *testing.T) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("orphan metadata still exists at %s", path)
 		}
+	}
+}
+
+func TestVacuumRepositoryLimitedShard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the explode subprocess")
+	}
+	dir := t.TempDir()
+	b := shardtest.Builder(t, &zoekt.Repository{ID: 1, Name: "empty"})
+	var buf bytes.Buffer
+	if err := b.Write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	var path string
+	// Double an empty shard until it reaches the repository limit, without
+	// creating 65,536 individual shard files.
+	for range 16 {
+		input := shardtest.IndexFile(data)
+		tmp, dst, err := index.Merge(dir, input, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = os.ReadFile(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = dst
+	}
+	bin := t.TempDir()
+	// Model successful explosion by removing the original compound shard.
+	if err := os.WriteFile(filepath.Join(bin, "zoekt-merge-index"), []byte("#!/bin/sh\n[ \"$1\" = explode ] || exit 1\nrm -f -- \"$2\" \"$2.meta\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		name       string
+		tombstones int
+		explode    bool
+	}{
+		{name: "full"},
+		{name: "one removed", tombstones: 1},
+		{name: "above minimum", tombstones: 13107}, // 52,429 live repos, just above 80%.
+		{name: "below minimum", tombstones: 13108, explode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, filepath.Base(path))
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			repos := make([]*zoekt.Repository, 65536)
+			for i := range repos {
+				repos[i] = &zoekt.Repository{ID: uint32(i + 1), Name: fmt.Sprintf("empty-%d", i), Tombstone: i < tc.tombstones}
+			}
+			tmp, meta, err := index.JsonMarshalRepoMetaTemp(path, repos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, meta); err != nil {
+				t.Fatal(err)
+			}
+			previousMerger := mockMerger
+			t.Cleanup(func() { mockMerger = previousMerger })
+			mockMerger = func() error {
+				tmp, dst, err := merge(t, dir, []string{path})
+				if err != nil {
+					return err
+				}
+				return os.Rename(tmp, dst)
+			}
+			s := &Server{IndexDir: dir, mergeOpts: mergeOpts{
+				minSizeBytes: 8 * int64(len(data)), targetSizeBytes: 10 * int64(len(data)),
+			}}
+			s.vacuum()
+			shards, err := filepath.Glob(filepath.Join(dir, "compound-*.zoekt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.explode {
+				if len(shards) != 0 {
+					t.Fatalf("undersized shard below repository minimum was not exploded: %v", shards)
+				}
+			} else {
+				if len(shards) != 1 {
+					t.Fatalf("expected one repository-limited shard, got %v", shards)
+				}
+				got, _, err := index.ReadMetadataPath(shards[0])
+				want := len(repos) - tc.tombstones
+				if err != nil || len(got) != want {
+					t.Fatalf("retained repositories = %d, want %d: %v", len(got), want, err)
+				}
+				for i, repo := range got {
+					if repo.Tombstone || repo.ID != uint32(i+tc.tombstones+1) {
+						t.Fatalf("repository %d was not preserved or compacted: %+v", i, repo)
+					}
+				}
+			}
+		})
 	}
 }
 
