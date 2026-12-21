@@ -417,10 +417,6 @@ func (s *Server) Run() {
 					workStart := time.Now()
 					lockWait = workStart.Sub(start)
 					cleanup(s.IndexDir, repos.IDs, time.Now(), s.shardMerging, &timings)
-					timings.next("git_cache")
-					if err := gitCache.cleanup(repos.IDs, time.Now()); err != nil {
-						s.logger.Error("failed to clean git clone cache", slog.Any("error", err))
-					}
 					fields = timings.finish()
 					workDuration = time.Since(workStart)
 				})
@@ -636,14 +632,6 @@ func (s *Server) index(ctx context.Context, args *indexArgs) (state indexState, 
 	// Sourcegraph should always provide a tenant ID.
 	if args.TenantID < 1 {
 		return indexStateFail, tenant.ErrMissingTenant
-	}
-
-	// Reclaim opt-outs even when the shard is already current and indexing
-	// below would be a no-op. Cached Git data is not part of index identity.
-	if !args.CacheGitRepo || len(args.Branches) == 0 {
-		if err := gitCache.remove(args); err != nil {
-			return indexStateFail, err
-		}
 	}
 
 	tr.LazyPrintf("branches: %v", args.Branches)
@@ -1266,9 +1254,6 @@ func (s *Server) DeleteAllData(ctx context.Context, _ *indexserverv1.DeleteAllDa
 			merr = multierr.Append(merr, err)
 		}
 		if err := purgeTenantShards(ctx, filepath.Join(s.IndexDir, ".trash")); err != nil {
-			merr = multierr.Append(merr, err)
-		}
-		if err := gitCache.removeTenant(tnt.ID()); err != nil {
 			merr = multierr.Append(merr, err)
 		}
 	})

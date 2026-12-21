@@ -96,7 +96,7 @@ func TestFetchRepoAndIndex_Integration(t *testing.T) {
 				timeout: time.Minute,
 			}
 
-			require.NoError(gitCache.fetch(ctx, gitDir, args, c, newTestLogger(t)))
+			require.NoError(fetchRepo(ctx, gitDir, args, c, newTestLogger(t)))
 			if len(tc.largeFiles) == 0 {
 				assertPartialBareFetch(t, gitDir, fixture)
 			}
