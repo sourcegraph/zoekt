@@ -746,6 +746,22 @@ func (r *Repository) GetPriority() float64 {
 	return r.priority
 }
 
+// HasTopic reports whether topic is one of the repository's topics, ignoring
+// case. The topics are the comma-separated "topics" value of RawConfig, which
+// zoekt-git-index fills from the zoekt.topics git config. An empty topic
+// never matches.
+func (r *Repository) HasTopic(topic string) bool {
+	if topic == "" {
+		return false
+	}
+	for t := range strings.SplitSeq(r.RawConfig["topics"], ",") {
+		if strings.EqualFold(strings.TrimSpace(t), topic) {
+			return true
+		}
+	}
+	return false
+}
+
 // monthsSince1970 returns the number of months since 1970. It returns values in
 // the range [0, maxUInt16]. The upper bound is reached in the year 7431, the
 // lower bound for all dates before 1970.
@@ -765,7 +781,8 @@ func monthsSince1970(t time.Time) uint16 {
 // computed while indexing so can't be synthesized from x.
 //
 // Note: We ignore RawConfig fields which are duplicated into Repository:
-// name and id.
+// name and id. Other RawConfig keys missing from x are removed from r, so
+// unsetting a zoekt.* git config key updates the index.
 func (r *Repository) MergeMutable(x *Repository) (mutated bool, err error) {
 	if r.ID != x.ID {
 		// Sourcegraph: strange behaviour may occur if ID changes but names don't.
@@ -793,6 +810,15 @@ func (r *Repository) MergeMutable(x *Repository) (mutated bool, err error) {
 		if r.RawConfig[k] != v {
 			mutated = true
 			r.RawConfig[k] = v
+		}
+	}
+	for k := range r.RawConfig {
+		if k == "name" || k == "id" {
+			continue
+		}
+		if _, ok := x.RawConfig[k]; !ok {
+			mutated = true
+			delete(r.RawConfig, k)
 		}
 	}
 

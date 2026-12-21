@@ -1878,3 +1878,95 @@ func TestSelectRepoSetUsesEveryRepoFilter(t *testing.T) {
 		t.Fatalf("searched %d of %d shards, want 1", got, n)
 	}
 }
+
+// TestSelectRepoSetTopic checks that a topic filter prunes the shards without
+// a repository that has the topic, and that it is dropped from the query only
+// when every repository of the remaining shards has the topic.
+func TestSelectRepoSetTopic(t *testing.T) {
+	shardGo := &rankedShard{repos: []*zoekt.Repository{
+		{ID: 1, Name: "go", RawConfig: map[string]string{"topics": "go,search"}},
+	}}
+	shardRust := &rankedShard{repos: []*zoekt.Repository{
+		{ID: 2, Name: "rust", RawConfig: map[string]string{"topics": "rust"}},
+	}}
+	shardMixed := &rankedShard{repos: []*zoekt.Repository{
+		{ID: 3, Name: "mixed-go", RawConfig: map[string]string{"topics": "Go"}},
+		{ID: 4, Name: "mixed-none"},
+	}}
+	shards := []*rankedShard{shardGo, shardRust, shardMixed}
+	sub := &query.Substring{Pattern: "needle"}
+
+	cases := []struct {
+		q          query.Q
+		wantShards []*rankedShard
+		wantQ      query.Q
+	}{{
+		q:          query.NewAnd(&query.Topic{Topic: "go"}, sub),
+		wantShards: []*rankedShard{shardGo, shardMixed},
+		wantQ:      query.NewAnd(&query.Topic{Topic: "go"}, sub),
+	}, {
+		q:          query.NewAnd(&query.Topic{Topic: "RUST"}, sub),
+		wantShards: []*rankedShard{shardRust},
+		wantQ:      sub,
+	}, {
+		q:          query.NewAnd(&query.Topic{Topic: "search"}, sub),
+		wantShards: []*rankedShard{shardGo},
+		wantQ:      sub,
+	}, {
+		q:          query.NewAnd(&query.Topic{Topic: "java"}, sub),
+		wantShards: nil,
+	}}
+	for _, tc := range cases {
+		got, gotQ := selectRepoSet(append([]*rankedShard(nil), shards...), tc.q)
+		if len(got) != len(tc.wantShards) {
+			t.Errorf("%s: selected %d shards, want %d", tc.q, len(got), len(tc.wantShards))
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.wantShards[i] {
+				t.Errorf("%s: shard %d is %s, want %s", tc.q, i, got[i].repos[0].Name, tc.wantShards[i].repos[0].Name)
+			}
+		}
+		if len(got) > 0 && gotQ.String() != tc.wantQ.String() {
+			t.Errorf("%s: got query %s, want %s", tc.q, gotQ, tc.wantQ)
+		}
+	}
+
+	// The same through Search: only the shards with the topic are searched.
+	const n = 20
+	ss := newShardedSearcher(1)
+	var searches atomic.Int64
+	doc := index.Document{Name: "f.go", Content: []byte("needle")}
+	var want []string
+	for i := 1; i <= n; i++ {
+		repo := &zoekt.Repository{ID: uint32(i), Name: fmt.Sprintf("repo%03d", i)}
+		if i%4 == 0 {
+			repo.RawConfig = map[string]string{"topics": "infra,go"}
+			want = append(want, repo.Name)
+		}
+		shard := shardtest.Searcher(t, shardtest.Builder(t, repo, doc))
+		ss.replace(map[string]zoekt.Searcher{
+			fmt.Sprintf("shard%d", i): &countingSearcher{Searcher: shard, searches: &searches},
+		})
+	}
+
+	q, err := query.Parse("topic:go needle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ss.Search(context.Background(), q, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range res.Files {
+		got = append(got, f.Repository)
+	}
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got repos %v, want %v", got, want)
+	}
+	if got := searches.Load(); got != int64(len(want)) {
+		t.Fatalf("searched %d of %d shards, want %d", got, n, len(want))
+	}
+}

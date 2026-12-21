@@ -318,6 +318,11 @@ func parseExpr(in []byte) (Q, int, error) {
 			Field: field,
 			Value: re,
 		}
+	case tokTopic:
+		if text == "" {
+			return nil, 0, fmt.Errorf("the topic: atom must have an argument")
+		}
+		expr = &Topic{Topic: text}
 	}
 
 	return expr, len(in) - len(b), nil
@@ -493,6 +498,7 @@ const (
 	tokPublic     = 16
 	tokFork       = 17
 	tokMeta       = 18
+	tokTopic      = 19
 )
 
 var tokNames = map[int]string{
@@ -514,6 +520,7 @@ var tokNames = map[int]string{
 	tokSym:        "Symbol",
 	tokType:       "Type",
 	tokMeta:       "Meta",
+	tokTopic:      "Topic",
 }
 
 var prefixes = map[string]int{
@@ -535,6 +542,7 @@ var prefixes = map[string]int{
 	"t:":        tokType,
 	"type:":     tokType,
 	"meta.":     tokMeta,
+	"topic:":    tokTopic,
 }
 
 var reservedWords = map[string]int{

@@ -25,6 +25,7 @@ message Q {
     Branch branch = 17;
     Boost boost = 18;
     Meta meta = 19;
+    Topic topic = 20;
   }
 }
 
@@ -154,4 +155,9 @@ message Boost {
 message Meta {
   string key = 1;
   string value = 2;
+}
+
+// Topic matches repositories that have the topic, ignoring case.
+message Topic {
+  string topic = 1;
 }

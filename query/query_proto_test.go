@@ -89,6 +89,9 @@ func TestQueryRoundtrip(t *testing.T) {
 			Field: "license",
 			Value: regexp.MustCompile("^MIT$"),
 		},
+		&Topic{
+			Topic: "machine learning",
+		},
 	}
 
 	for _, q := range testCases {

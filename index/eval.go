@@ -133,6 +133,10 @@ func (d *indexData) simplify(in query.Q) query.Q {
 				}
 				return r.Value.MatchString(v)
 			})
+		case *query.Topic:
+			return d.simplifyMultiRepo(q, func(repo *zoekt.Repository) bool {
+				return repo.HasTopic(r.Topic)
+			})
 		}
 		return q
 	})

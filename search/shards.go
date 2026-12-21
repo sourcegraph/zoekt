@@ -798,6 +798,11 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 				}
 				return setQuery.Value.MatchString(v)
 			})
+		case *query.Topic:
+			setSize = 0 // Unknown size, we filter on each repository's topics.
+			hasRepos = hasReposForPredicate(func(repo *zoekt.Repository) bool {
+				return repo.HasTopic(setQuery.Topic)
+			})
 		default:
 			continue
 		}
@@ -855,7 +860,7 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 		// (content baz). This work can be done now once, rather than per shard.
 		var replacement query.Q
 		switch c := c.(type) {
-		case *query.RepoSet, *query.RepoIDs, *query.Repo, *query.Meta:
+		case *query.RepoSet, *query.RepoIDs, *query.Repo, *query.Meta, *query.Topic:
 			replacement = &query.Const{Value: true}
 
 		case *query.BranchesRepos:

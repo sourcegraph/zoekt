@@ -105,6 +105,13 @@ func TestParseQuery(t *testing.T) {
 		{"sym:a(b|d)e", &Symbol{&Regexp{Regexp: mustParseRE("a[bd]e")}}},
 		{"(file:helpers\\.go)", &Substring{Pattern: "helpers.go", FileName: true}},
 		{"(repo:go)", &Repo{regexp.MustCompile("go")}},
+		{"topic:go", &Topic{Topic: "go"}},
+		{"(topic:go)", &Topic{Topic: "go"}},
+		{"-topic:go", &Not{&Topic{Topic: "go"}}},
+		{"topic:\"machine learning\"", &Topic{Topic: "machine learning"}},
+		{"topic:Go case:yes", &Topic{Topic: "Go"}},
+		{"topic:go abc", NewAnd(&Topic{Topic: "go"}, &Substring{Pattern: "abc"})},
+		{"topic:go or topic:rust", NewOr(&Topic{Topic: "go"}, &Topic{Topic: "rust"})},
 		{"-(file:helpers\\.go)", &Not{&Substring{Pattern: "helpers.go", FileName: true}}},
 
 		// case
@@ -151,6 +158,8 @@ func TestParseQuery(t *testing.T) {
 		{"case:foo", nil},
 
 		{"sym:", nil},
+		{"topic:", nil},
+		{"topic:\"\"", nil},
 		{"abc or", nil},
 		{"or abc", nil},
 		{"def or or abc", nil},
