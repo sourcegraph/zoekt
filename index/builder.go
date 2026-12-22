@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/url"
@@ -412,22 +413,42 @@ func (o *Options) IncrementalSkipIndexing() bool {
 // IndexState checks how the index present on disk compares to the build
 // options and returns the IndexState and the name of the first shard.
 func (o *Options) IndexState() (IndexState, string) {
-	// Open the latest version we support that is on disk.
-	fn := o.findShard()
-	if fn == "" {
-		return IndexStateMissing, fn
+	first, version := o.findShard()
+	if first == "" {
+		return IndexStateMissing, first
+	}
+	hash := o.GetHash()
+	state := o.shardState(first, hash)
+	if version == 0 {
+		return state, first
 	}
 
+	// A shrink publishes zero before retiring the old tail. Check consecutive
+	// siblings without scanning the entire index directory on every sync.
+	for i := 1; state == IndexStateEqual || state == IndexStateMeta; i++ {
+		path := o.shardNameVersion(version, i)
+		// Opening a non-regular sibling (e.g. a named pipe) may block.
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			break
+		}
+		// Only shard zero determines whether mutable metadata needs updating.
+		if other := o.shardState(path, hash); other != IndexStateEqual && other != IndexStateMeta {
+			state = other
+		}
+	}
+	return state, first
+}
+
+func (o *Options) shardState(fn, hash string) IndexState {
 	repos, index, err := ReadMetadataPathAlive(fn)
 	if os.IsNotExist(err) {
-		return IndexStateMissing, fn
+		return IndexStateMissing
 	} else if err != nil {
-		return IndexStateCorrupt, fn
+		return IndexStateCorrupt
 	}
-
 	for _, v := range readVersions {
 		if v.IndexFormatVersion == index.IndexFormatVersion && v.FeatureVersion != index.IndexFeatureVersion {
-			return IndexStateVersion, fn
+			return IndexStateVersion
 		}
 	}
 
@@ -440,15 +461,15 @@ func (o *Options) IndexState() (IndexState, string) {
 	}
 
 	if repo == nil {
-		return IndexStateCorrupt, fn
+		return IndexStateCorrupt
 	}
 
-	if repo.IndexOptions != o.GetHash() {
-		return IndexStateOption, fn
+	if repo.IndexOptions != hash {
+		return IndexStateOption
 	}
 
 	if !reflect.DeepEqual(repo.Branches, o.RepositoryDescription.Branches) {
-		return IndexStateContent, fn
+		return IndexStateContent
 	}
 
 	// We can mutate repo since it lives in the scope of this function call.
@@ -456,12 +477,12 @@ func (o *Options) IndexState() (IndexState, string) {
 		// non-nil err means we are trying to update an immutable field =>
 		// reindex content.
 		slog.Warn("immutable field changed, requires re-index", "error", err)
-		return IndexStateContent, fn
+		return IndexStateContent
 	} else if updated {
-		return IndexStateMeta, fn
+		return IndexStateMeta
 	}
 
-	return IndexStateEqual, fn
+	return IndexStateEqual
 }
 
 // DeltaBaseShard is a shard of a repository's existing index that a delta
@@ -489,7 +510,7 @@ func (o *Options) FindRepositoryMetadata() (repository *zoekt.Repository, metada
 		r := o.DeltaBase[0].Repository
 		return &r, nil, true, nil
 	}
-	shard := o.findShard()
+	shard, _ := o.findShard()
 	if shard == "" {
 		return nil, nil, false, nil
 	}
@@ -515,17 +536,18 @@ func (o *Options) FindRepositoryMetadata() (repository *zoekt.Repository, metada
 	return nil, nil, false, fmt.Errorf("matching shard %q doesn't contain metadata for repo id %d (%q)", shard, ID, name)
 }
 
-func (o *Options) findShard() string {
+// findShard returns shard zero and its format version, or version zero for a compound shard.
+func (o *Options) findShard() (string, int) {
 	for _, v := range readVersions {
 		fn := o.shardNameVersion(v.IndexFormatVersion, 0)
 		if _, err := os.Stat(fn); err == nil {
-			return fn
+			return fn, v.IndexFormatVersion
 		}
 	}
 
 	// Brute force finding the shard in compound shards. We should only hit this
 	// code path for repositories that don't exist yet or are in compound shards.
-	return o.findCompoundShard()
+	return o.findCompoundShard(), 0
 }
 
 func (o *Options) findCompoundShard() string {
@@ -542,34 +564,85 @@ func (o *Options) findCompoundShard() string {
 	return ""
 }
 
+// FindAllShards returns the supplied delta base, consecutive simple shards,
+// or a matching compound shard.
 func (o *Options) FindAllShards() []string {
+	shards, _ := o.findAllShards()
+	return shards
+}
+
+// findAllShards also returns the format version for simple shards on disk.
+func (o *Options) findAllShards() ([]string, int) {
 	if o.deltaBase() {
 		paths := make([]string, len(o.DeltaBase))
 		for i, s := range o.DeltaBase {
 			paths[i] = s.Path
 		}
-		return paths
+		return paths, 0
 	}
-	for _, v := range readVersions {
-		fn := o.shardNameVersion(v.IndexFormatVersion, 0)
-		if _, err := os.Stat(fn); err == nil {
-			shards := []string{fn}
-			for i := 1; ; i++ {
-				fn := o.shardNameVersion(v.IndexFormatVersion, i)
-				if _, err := os.Stat(fn); err != nil {
-					return shards
+	first, version := o.findShard()
+	if first == "" {
+		return nil, 0
+	}
+	shards := []string{first}
+	if version != 0 {
+		for i := 1; ; i++ {
+			fn := o.shardNameVersion(version, i)
+			if _, err := os.Stat(fn); err != nil {
+				break
+			}
+			shards = append(shards, fn)
+		}
+	}
+	return shards, version
+}
+
+// A previous build may have removed lower-numbered shards first. Look
+// beyond the contiguous prefix only when retiring old simple shards.
+func (o *Options) pathsPastGap(zero string, version, count int) ([]string, error) {
+	dir := filepath.Dir(zero)
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	prefix := strings.TrimSuffix(filepath.Base(zero), "00000.zoekt")
+	var paths []string
+	for {
+		names, err := d.Readdirnames(256)
+		if err == io.EOF {
+			return paths, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".zoekt") {
+				continue
+			}
+			n := shardNumber(name)
+			if n < count {
+				continue
+			}
+			path := o.shardNameVersion(version, n)
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				paths = append(paths, path)
+				meta := path + ".meta"
+				if info, err := os.Stat(meta); err == nil && info.Mode().IsRegular() {
+					paths = append(paths, meta)
 				}
-				shards = append(shards, fn)
 			}
 		}
 	}
+}
 
-	// lazily fallback to findShard which will look for a compound shard.
-	if fn := o.findShard(); fn != "" {
-		return []string{fn}
+func shardNumber(path string) int {
+	name := strings.TrimSuffix(strings.TrimSuffix(path, ".meta"), ".zoekt")
+	n, err := strconv.Atoi(name[strings.LastIndexByte(name, '.')+1:])
+	if err != nil { // Compound shard names need not have a shard number.
+		return 0
 	}
-
-	return nil
+	return n
 }
 
 // IgnoreSizeMax determines whether the max size should be ignored.
@@ -775,7 +848,7 @@ func (b *Builder) Finish() error {
 	artifactPaths := make(map[string]string)
 	maps.Copy(artifactPaths, b.finishedShards)
 
-	oldShards := b.opts.FindAllShards()
+	oldShards, version := b.opts.findAllShards()
 
 	if b.opts.IsDelta {
 		// Delta shard builds need to update FileTombstone and branch commit information for all
@@ -864,12 +937,18 @@ func (b *Builder) Finish() error {
 
 	var toDelete map[string]struct{}
 	if !b.opts.IsDelta {
-		// Non-delta shard builds delete all existing shards before they write out
-		// new ones.
-		// By contrast, delta shard builds work by stacking changes on top of existing shards.
-		// So, we skip populating the toDelete map if we're building delta shards.
-
 		toDelete = make(map[string]struct{})
+		if version != 0 {
+			// Gap recovery is best-effort: publication only requires access
+			// to known paths, not permission to list the directory.
+			paths, err := b.opts.pathsPastGap(oldShards[0], version, len(oldShards))
+			if err != nil {
+				slog.Warn("failed to scan for shards beyond a gap", "error", err)
+			}
+			for _, p := range paths {
+				toDelete[p] = struct{}{}
+			}
+		}
 		for _, name := range oldShards {
 			paths, err := IndexFilePaths(name)
 			if err != nil {
@@ -895,14 +974,8 @@ func (b *Builder) Finish() error {
 	}
 	artifacts := make([]publicationArtifact, 0, len(artifactPaths))
 	for tmp, final := range artifactPaths {
-		name := strings.TrimSuffix(final, ".meta")
-		isMeta := name != final
-		name = strings.TrimSuffix(name, ".zoekt")
-		shardNum, err := strconv.Atoi(name[strings.LastIndexByte(name, '.')+1:])
-		if err != nil {
-			// Compound shard names need not have a shard number.
-			shardNum = 0
-		}
+		isMeta := strings.HasSuffix(final, ".meta")
+		shardNum := shardNumber(final)
 		artifacts = append(artifacts, publicationArtifact{finishedShard{tmp, final}, isMeta, shardNum == 0, shardNum})
 	}
 	// Publish data before metadata, ascending with shard zero last for discovery and indexing decisions.
@@ -958,9 +1031,23 @@ func (b *Builder) Finish() error {
 		return b.buildError
 	}
 
-	for p := range toDelete {
-		// Don't delete compound shards, set tombstones instead.
-		if b.opts.ShardMerging && strings.HasPrefix(filepath.Base(p), "compound-") {
+	// Remove the highest numbers first so an interruption doesn't create
+	// gaps. For each shard, remove the data before its sidecar.
+	paths := slices.Collect(maps.Keys(toDelete))
+	sort.Slice(paths, func(i, j int) bool {
+		a, b := shardNumber(paths[i]), shardNumber(paths[j])
+		if a == b {
+			return paths[i] < paths[j]
+		}
+		return a > b
+	})
+	var keepMeta string
+	for _, p := range paths {
+		if p == keepMeta {
+			continue
+		}
+		// A known simple index can also have a compound- name.
+		if b.opts.ShardMerging && !hadShardZero && strings.HasPrefix(filepath.Base(p), "compound-") {
 			if !strings.HasSuffix(p, ".zoekt") {
 				continue
 			}
@@ -970,7 +1057,14 @@ func (b *Builder) Finish() error {
 		}
 		slog.Info("removing old shard file", "shard", p)
 		if err := os.Remove(p); err != nil {
+			if version != 0 && shardNumber(p) >= len(oldShards) {
+				// The shard may still be searchable and need its tombstones.
+				keepMeta = p + ".meta"
+				slog.Warn("failed to remove shard file beyond a gap", "shard", p, "error", err)
+				continue
+			}
 			b.buildError = err
+			break
 		}
 	}
 
