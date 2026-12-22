@@ -89,6 +89,18 @@ message SearchOptions {
   // Scheduler queue used to admit this request.
   SchedulingClass scheduling_class = 17;
 
+  enum SortBy {
+    // Order files by descending score.
+    SORT_BY_SCORE_UNSPECIFIED = 0;
+    // Order files by ascending repository name, then file name. Shards are
+    // still evaluated in rank order, so the order is only exact when no limit
+    // stopped the search early. Only defined for Search, not StreamSearch.
+    SORT_BY_PATH = 1;
+  }
+
+  // Order in which files are sorted before the display limits truncate them.
+  SortBy sort_by = 19;
+
   // Truncates the number of documents (i.e. files) after collating and
   // sorting the results.
   int64 max_doc_display_count = 8;

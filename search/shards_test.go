@@ -522,6 +522,44 @@ func TestShardedSearcher_DocumentRanking(t *testing.T) {
 	}
 }
 
+func TestSearchSortByPath(t *testing.T) {
+	ss := newShardedSearcher(1)
+
+	addShard := func(repo string, rank uint16, docs ...index.Document) {
+		r := &zoekt.Repository{ID: hash(repo), Name: repo, Rank: rank}
+		ss.replace(map[string]zoekt.Searcher{repo: shardtest.Searcher(t, shardtest.Builder(t, r, docs...))})
+	}
+
+	// Files that come first by path are weak matches in low ranked repos, so
+	// sorting after truncating by score would drop them.
+	addShard("a", 1,
+		index.Document{Name: "z.go", Content: []byte("foobar")},
+		index.Document{Name: "dir/a.go", Content: []byte("foobar")})
+	addShard("b", 2, index.Document{Name: "a.go", Content: []byte("foobar")})
+	addShard("c", 3,
+		index.Document{Name: "a.go", Content: []byte("foo")},
+		index.Document{Name: "b.go", Content: []byte("foo")})
+
+	search := func(sortBy zoekt.SortBy) []string {
+		t.Helper()
+		res, err := ss.Search(context.Background(), &query.Substring{Pattern: "foo"}, &zoekt.SearchOptions{
+			SortBy:             sortBy,
+			MaxDocDisplayCount: 3,
+		})
+		require.NoError(t, err)
+		require.Zero(t, res.FilesSkipped+res.ShardsSkipped)
+
+		var got []string
+		for _, f := range res.Files {
+			got = append(got, f.Repository+":"+f.FileName)
+		}
+		return got
+	}
+
+	assert.Equal(t, []string{"a:dir/a.go", "a:z.go", "b:a.go"}, search(zoekt.SortByPath))
+	assert.NotContains(t, search(zoekt.SortByScore), "a:dir/a.go")
+}
+
 func TestFilteringShardsByRepoSetOrBranchesReposOrRepoIDs(t *testing.T) {
 	ss := newShardedSearcher(1)
 

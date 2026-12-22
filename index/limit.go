@@ -2,20 +2,38 @@ package index
 
 import (
 	"bytes"
+	"cmp"
 	"log"
 	"slices"
+	"strings"
 
 	"github.com/sourcegraph/zoekt"
 )
 
 // SortAndTruncateFiles is a convenience around SortFiles and
-// DisplayTruncator. Given an aggregated files it will sort and then truncate
-// based on the search options.
+// DisplayTruncator. Given an aggregated files it will sort in the order
+// selected by opts.SortBy and then truncate based on the search options.
 func SortAndTruncateFiles(files []zoekt.FileMatch, opts *zoekt.SearchOptions) []zoekt.FileMatch {
-	SortFiles(files)
+	if opts.SortBy == zoekt.SortByPath {
+		sortFilesByPath(files)
+	} else {
+		SortFiles(files)
+	}
 	truncator, _ := NewDisplayTruncator(opts)
 	files, _ = truncator(files)
 	return files
+}
+
+// sortFilesByPath sorts files by repository name, then file name. Equal paths
+// (e.g. from different branches) keep the higher score first.
+func sortFilesByPath(files []zoekt.FileMatch) {
+	slices.SortFunc(files, func(a, b zoekt.FileMatch) int {
+		return cmp.Or(
+			strings.Compare(a.Repository, b.Repository),
+			strings.Compare(a.FileName, b.FileName),
+			cmp.Compare(b.Score, a.Score),
+		)
+	})
 }
 
 // DisplayTruncator is a stateful function which enforces Document and Match

@@ -1042,6 +1042,16 @@ const (
 	SchedulingClassBatch
 )
 
+// SortBy selects the order of the file matches in a search result.
+type SortBy int8
+
+const (
+	// SortByScore orders files by descending score. It is the default.
+	SortByScore SortBy = iota
+	// SortByPath orders files by ascending repository name, then file name.
+	SortByPath
+)
+
 // ErrOverloaded is returned when a search is rejected because the server
 // could not start it in time. No shards were searched. Over gRPC it is
 // reported as codes.ResourceExhausted.
@@ -1084,6 +1094,18 @@ type SearchOptions struct {
 	// SchedulingClass selects the scheduler queue used to admit this request.
 	// The zero value is SchedulingClassInteractive.
 	SchedulingClass SchedulingClass
+
+	// SortBy selects the order in which files are sorted before
+	// MaxDocDisplayCount and MaxMatchDisplayCount truncate them. The zero
+	// value is SortByScore.
+	//
+	// Shards are still evaluated in rank order, so with SortByPath the result
+	// is only the exact path order when no limit stopped the search early
+	// (Stats.FilesSkipped and Stats.ShardsSkipped are zero).
+	//
+	// SortBy is only defined for Search. StreamSearch sends results as they
+	// arrive, so it can at most order what it collected before FlushWallTime.
+	SortBy SortBy
 
 	// Truncates the number of documents (i.e. files) after collating and
 	// sorting the results.
@@ -1183,6 +1205,7 @@ func (s *SearchOptions) String() string {
 	addDuration("MaxWallTime", s.MaxWallTime)
 	addDuration("FlushWallTime", s.FlushWallTime)
 	addInt("SchedulingClass", int(s.SchedulingClass))
+	addInt("SortBy", int(s.SortBy))
 
 	addBool("EstimateDocCount", s.EstimateDocCount)
 	addBool("Whole", s.Whole)
