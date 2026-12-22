@@ -225,7 +225,8 @@ document.onkeydown=function(e){
       {{ $fileCount := len .FileMatches }}
       Found {{.Stats.MatchCount}} results in {{.Stats.FileCount}} files{{if or (lt $fileCount .Stats.FileCount) (or (gt .Stats.ShardsSkipped 0) (gt .Stats.FilesSkipped 0)) }},
         showing top {{ $fileCount }} files (<a rel="nofollow"
-           href="search?q={{.Last.Query}}&num={{More .Last.Num}}">show more</a>).
+           href="search?q={{.Last.Query}}&num={{More .Last.Num}}{{if .Last.Order}}&order={{.Last.Order}}{{end}}">show more</a>).
+        {{if and .Last.Order (or (gt .Stats.ShardsSkipped 0) (gt .Stats.FilesSkipped 0))}}The search stopped early, so files may be missing from the path order.{{end}}
       {{else}}.{{end}}
     </h5>
     {{range .FileMatches}}
