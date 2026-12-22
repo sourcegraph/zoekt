@@ -30,6 +30,10 @@ type LastInput struct {
 	Num   int
 	Ctx   int
 
+	// Order is the sort order of the file matches: "" for relevance or
+	// "path".
+	Order string
+
 	// If set, focus on the search box.
 	AutoFocus bool
 
