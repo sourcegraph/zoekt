@@ -282,8 +282,18 @@ func repoConfig(hostname string, r *gitea.Repository) map[string]string {
 
 		"zoekt.archived": marshalBool(r.Archived),
 		"zoekt.fork":     marshalBool(r.Fork),
-		"zoekt.public":   marshalBool(!r.Private && !r.Internal), // count internal repos as private
+		"zoekt.public":   marshalBool(isPublic(r)),
 	}
+}
+
+// isPublic reports whether anyone can see the repository without signing in.
+// Gitea only sets Internal when the owner is private, so a public repository
+// whose owner is limited to signed-in users has to be checked separately.
+func isPublic(r *gitea.Repository) bool {
+	if r.Private || r.Internal {
+		return false
+	}
+	return r.Owner == nil || r.Owner.Visibility != gitea.VisibleTypeLimited
 }
 
 func marshalBool(b bool) string {
