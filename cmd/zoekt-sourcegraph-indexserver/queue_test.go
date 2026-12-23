@@ -59,6 +59,40 @@ func TestQueue(t *testing.T) {
 	}
 }
 
+// TestQueueConcurrentUpdate accepts either order of Pop and AddOrUpdate.
+func TestQueueConcurrentUpdate(t *testing.T) {
+	q := NewQueue(0, 0, newTestLogger(t))
+	old := mkHEADIndexOptions(1, "old")
+	updated := mkHEADIndexOptions(1, "new")
+	for range 10 {
+		q.AddOrUpdate(old)
+		done := make(chan struct{})
+		go func() {
+			q.AddOrUpdate(updated)
+			close(done)
+		}()
+		item, ok := q.Pop()
+		<-done
+		if !ok {
+			t.Fatal("expected a queued repository")
+		}
+		if cmp.Equal(item.Opts, old) {
+			// The update arrived after Pop and must still be pending.
+			q.SetIndexed(item.Opts, indexStateSuccess)
+			item, ok = q.Pop()
+			if !ok {
+				t.Fatal("lost pending update")
+			}
+		}
+		if d := cmp.Diff(updated, item.Opts); d != "" {
+			t.Fatalf("updated options (-want +got):\n%s", d)
+		}
+		if q.Len() != 0 {
+			t.Fatal("update queued twice")
+		}
+	}
+}
+
 func TestQueueFIFO(t *testing.T) {
 	// Tests that the queue fallbacks to FIFO if everything has the same
 	// priority
