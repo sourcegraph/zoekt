@@ -254,20 +254,7 @@ func cloneRepos(destDir string, repos []*gitea.Repository) error {
 		}
 		log.Printf("cloning %s", r.HTMLURL)
 
-		config := map[string]string{
-			"zoekt.web-url-type": "gitea",
-			"zoekt.web-url":      r.HTMLURL,
-			"zoekt.name":         filepath.Join(host.Hostname(), r.FullName),
-
-			"zoekt.gitea-stars":       strconv.Itoa(r.Stars),
-			"zoekt.gitea-watchers":    strconv.Itoa(r.Watchers),
-			"zoekt.gitea-subscribers": strconv.Itoa(r.Watchers), // FIXME: Get repo subscribers from API
-			"zoekt.gitea-forks":       strconv.Itoa(r.Forks),
-
-			"zoekt.archived": marshalBool(r.Archived),
-			"zoekt.fork":     marshalBool(r.Fork),
-			"zoekt.public":   marshalBool(r.Private || r.Internal), // count internal repos as private
-		}
+		config := repoConfig(host.Hostname(), r)
 		dest, err := gitindex.CloneRepo(destDir, r.FullName, r.CloneURL, config)
 		if err != nil {
 			return err
@@ -279,6 +266,34 @@ func cloneRepos(destDir string, repos []*gitea.Repository) error {
 	}
 
 	return nil
+}
+
+// repoConfig returns the zoekt.* git config settings for a Gitea repository.
+func repoConfig(hostname string, r *gitea.Repository) map[string]string {
+	return map[string]string{
+		"zoekt.web-url-type": "gitea",
+		"zoekt.web-url":      r.HTMLURL,
+		"zoekt.name":         filepath.Join(hostname, r.FullName),
+
+		"zoekt.gitea-stars":       strconv.Itoa(r.Stars),
+		"zoekt.gitea-watchers":    strconv.Itoa(r.Watchers),
+		"zoekt.gitea-subscribers": strconv.Itoa(r.Watchers), // FIXME: Get repo subscribers from API
+		"zoekt.gitea-forks":       strconv.Itoa(r.Forks),
+
+		"zoekt.archived": marshalBool(r.Archived),
+		"zoekt.fork":     marshalBool(r.Fork),
+		"zoekt.public":   marshalBool(isPublic(r)),
+	}
+}
+
+// isPublic reports whether anyone can see the repository without signing in.
+// Gitea only sets Internal when the owner is private, so a public repository
+// whose owner is limited to signed-in users has to be checked separately.
+func isPublic(r *gitea.Repository) bool {
+	if r.Private || r.Internal {
+		return false
+	}
+	return r.Owner == nil || r.Owner.Visibility != gitea.VisibleTypeLimited
 }
 
 func marshalBool(b bool) string {
