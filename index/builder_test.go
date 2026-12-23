@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -300,6 +301,217 @@ func TestPartialSuccess(t *testing.T) {
 	} else if len(fs) != 0 {
 		t.Errorf("got shards %v, want []", fs)
 	}
+}
+
+func TestIndexStateNullSibling(t *testing.T) {
+	o := Options{IndexDir: t.TempDir(), RepositoryDescription: zoekt.Repository{Name: "repo"}}
+	o.SetDefaults()
+	shards := createTestShard(t, o.IndexDir, o.RepositoryDescription, 3)
+	require.NoError(t, os.WriteFile(shards[2]+".meta", []byte("null"), 0o600))
+	if state, _ := o.IndexState(); state != IndexStateCorrupt {
+		t.Errorf("null sibling metadata: got %s, want corrupt", state)
+	}
+}
+
+func TestIndexStateSiblingMetadata(t *testing.T) {
+	o := Options{IndexDir: t.TempDir(), RepositoryDescription: zoekt.Repository{Name: "repo"}}
+	o.SetDefaults()
+	shards := createTestShard(t, o.IndexDir, o.RepositoryDescription, 3)
+	sibling := shards[1]
+	repos, _, err := ReadMetadataPath(sibling)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		field  string
+		change func(*zoekt.Repository)
+		want   IndexState
+	}{
+		{"name", func(r *zoekt.Repository) { r.Name = "other" }, IndexStateCorrupt},
+		{"ID", func(r *zoekt.Repository) { r.ID++ }, IndexStateContent},
+		{"tombstone", func(r *zoekt.Repository) { r.Tombstone = true }, IndexStateCorrupt},
+		{"options", func(r *zoekt.Repository) { r.IndexOptions = "old" }, IndexStateOption},
+		{"branches", func(r *zoekt.Repository) { r.Branches = []zoekt.RepositoryBranch{{Name: "main", Version: "old"}} }, IndexStateContent},
+	} {
+		repo := *repos[0]
+		tc.change(&repo)
+		tmp, meta, err := JsonMarshalRepoMetaTemp(sibling, &repo)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(tmp, meta))
+		if state, _ := o.IndexState(); state != tc.want {
+			t.Errorf("sibling %s change: got %s, want %s", tc.field, state, tc.want)
+		}
+		require.NoError(t, os.Remove(meta))
+	}
+
+	// Keep the encoded widths so the table of contents stays valid.
+	data, err := os.ReadFile(sibling)
+	require.NoError(t, err)
+	old := fmt.Sprintf(`"IndexFeatureVersion":%d`, FeatureVersion)
+	prev := fmt.Sprintf(`"IndexFeatureVersion":%d`, FeatureVersion-1)
+	require.Len(t, prev, len(old))
+	require.Contains(t, string(data), old)
+	require.NoError(t, os.WriteFile(sibling, bytes.Replace(data, []byte(old), []byte(prev), 1), 0o600))
+	state, _ := o.IndexState()
+	require.Equal(t, IndexStateVersion, state)
+}
+
+func TestBuilderFinishDanglingShard(t *testing.T) {
+	dir := t.TempDir()
+	// Even with merging enabled, a numbered sibling is simple.
+	repo := zoekt.Repository{Name: "compound-tools", ID: 22}
+	shards := createTestShard(t, dir, repo, 3)
+	require.NoError(t, os.Remove(shards[1]))
+	if err := os.Symlink("missing", shards[1]); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	createTestShard(t, dir, repo, 1, func(o *Options) { o.ShardMerging = true })
+	require.NoFileExists(t, shards[2])
+	require.NoFileExists(t, shards[2]+".meta")
+}
+
+func TestBuilderFinishWithoutDirectoryRead(t *testing.T) {
+	dir := t.TempDir()
+	repo := zoekt.Repository{Name: "repo"}
+	shards := createTestShard(t, dir, repo, 3)
+	require.NoError(t, os.Chmod(dir, 0o300))
+	defer func() { require.NoError(t, os.Chmod(dir, 0o700)) }()
+	if _, err := os.ReadDir(dir); !os.IsPermission(err) {
+		t.Skip("requires a directory that cannot be listed")
+	}
+
+	repo.Branches = []zoekt.RepositoryBranch{{Name: "main", Version: "new"}}
+	createTestShard(t, dir, repo, 1)
+	repos, _, err := ReadMetadataPath(shards[0])
+	require.NoError(t, err)
+	require.Equal(t, repo.Branches, repos[0].Branches)
+	require.NoFileExists(t, shards[1])
+	require.NoFileExists(t, shards[2])
+}
+
+func TestBuilderFinishUnresolvablePaths(t *testing.T) {
+	o := Options{IndexDir: t.TempDir(), RepositoryDescription: zoekt.Repository{Name: "repo"}}
+	o.SetDefaults()
+	shards := createTestShard(t, o.IndexDir, o.RepositoryDescription, 3)
+	require.NoError(t, os.Remove(shards[1]))
+	// Stat fails with ELOOP rather than ENOENT.
+	if err := os.Symlink(filepath.Base(shards[1]), shards[1]); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Base(shards[2])+".meta", shards[2]+".meta"))
+	require.True(t, o.IncrementalSkipIndexing())
+	createTestShard(t, o.IndexDir, o.RepositoryDescription, 1)
+	require.NoFileExists(t, shards[2])
+}
+
+func TestBuilderFinishInterruptedShrink(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "[index]")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	repo := zoekt.Repository{Name: "org/repo", Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "old"}}}
+	opts := Options{IndexDir: dir, RepositoryDescription: repo}
+	opts.SetDefaults()
+	old := createTestShard(t, dir, repo, 4)
+	require.True(t, opts.IncrementalSkipIndexing())
+
+	// Publish only shard zero, leaving the old tail on disk.
+	repo.Branches = []zoekt.RepositoryBranch{{Name: "main", Version: "new"}}
+	opts.RepositoryDescription = repo
+	fresh := createTestShard(t, t.TempDir(), repo, 1)
+	require.NoError(t, os.Rename(fresh[0], old[0]))
+	if state, first := opts.IndexState(); state != IndexStateContent || first != old[0] {
+		t.Errorf("after replacing shard zero got %s, %s; want content mismatch, %s", state, first, old[0])
+	}
+
+	opts.RepositoryDescription.URL = "https://example.org/new"
+	if state, _ := opts.IndexState(); state != IndexStateContent {
+		t.Errorf("stale sibling behind metadata change: got %s, want content mismatch", state)
+	}
+	opts.RepositoryDescription = repo
+
+	// An older indexer could have removed shard one first. Shard numbers
+	// have a minimum width of five, not a maximum.
+	require.NoError(t, os.Remove(old[1]))
+	low, high := opts.shardName(99999), opts.shardName(100000)
+	for i, path := range []string{low, high} {
+		require.NoError(t, os.Rename(old[i+2], path))
+		repos, _, err := ReadMetadataPath(path)
+		require.NoError(t, err)
+		tmp, meta, err := JsonMarshalRepoMetaTemp(path, repos[0])
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(tmp, meta))
+	}
+	// Include the smallest gap and enough numbered files to span batches.
+	for i := 2; i <= 260; i++ {
+		require.NoError(t, os.WriteFile(opts.shardName(i), nil, 0o600))
+	}
+	neighbor := createTestShard(t, dir, zoekt.Repository{Name: "org/repo_v16.other", ID: 2}, 2)[1]
+	require.NoError(t, os.Mkdir(opts.shardName(300), 0o700))
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	createTestShard(t, dir, repo, 1)
+	for _, path := range []string{low, high} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("retry left stale shard %s: %v", path, err)
+		}
+	}
+	data := strings.Index(logs.String(), filepath.Base(high))
+	sidecar := strings.Index(logs.String(), filepath.Base(high)+".meta")
+	if data < 0 || sidecar <= data || strings.Index(logs.String(), filepath.Base(low)) <= sidecar {
+		t.Error("expected shard 100000 and its sidecar to be retired before shard 99999")
+	}
+	require.NoFileExists(t, high+".meta")
+	require.NoFileExists(t, low+".meta")
+	require.FileExists(t, neighbor)
+	require.DirExists(t, opts.shardName(300))
+	for i := 2; i <= 260; i++ {
+		require.NoFileExists(t, opts.shardName(i))
+	}
+	require.True(t, opts.IncrementalSkipIndexing())
+}
+
+func TestBuilderFinishRetirementErrorPastGap(t *testing.T) {
+	o := Options{IndexDir: t.TempDir(), RepositoryDescription: zoekt.Repository{Name: "repo"}, Parallelism: 1, ShardMax: 1}
+	shards := createTestShard(t, o.IndexDir, o.RepositoryDescription, 5)
+	require.NoError(t, os.Remove(shards[2]))
+	b, err := NewBuilder(o)
+	require.NoError(t, err)
+	require.NoError(t, b.AddFile("new", []byte("data")))
+
+	// Stage zero at shard four's path so publication makes it disappear
+	// between the gap scan and retirement, forcing os.Remove to fail.
+	require.Len(t, b.finishedShards, 1)
+	for tmp := range b.finishedShards {
+		require.NoError(t, os.Rename(tmp, shards[4]))
+	}
+	b.finishedShards = map[string]string{shards[4]: shards[0]}
+	// A failed unlink may leave data searchable. Keep its tombstones.
+	tombstones := []byte(`{"FileTombstones":{"4":{}}}`)
+	require.NoError(t, os.WriteFile(shards[4]+".meta", tombstones, 0o600))
+	if err := b.Finish(); err != nil {
+		t.Errorf("Finish after shard four disappeared: %v", err)
+	}
+	require.FileExists(t, shards[0])
+	require.NoFileExists(t, shards[1])
+	require.NoFileExists(t, shards[3])
+	require.NoFileExists(t, shards[4])
+	meta, err := os.ReadFile(shards[4] + ".meta")
+	require.NoError(t, err)
+	require.Equal(t, tombstones, meta)
+}
+
+func TestBuilderFinishRetirementError(t *testing.T) {
+	o := Options{IndexDir: t.TempDir(), RepositoryDescription: zoekt.Repository{Name: "repo"}}
+	shards := createTestShard(t, o.IndexDir, o.RepositoryDescription, 3)
+	// The highest shard cannot be unlinked. Removing one would leave a gap.
+	require.NoError(t, os.Remove(shards[2]))
+	require.NoError(t, os.Mkdir(shards[2], 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(shards[2], "entry"), nil, 0o600))
+	b, err := NewBuilder(o)
+	require.NoError(t, err)
+	require.NoError(t, b.AddFile("new", []byte("data")))
+	err = b.Finish()
+	require.Error(t, err)
+	require.Equal(t, err, b.Finish())
+	require.FileExists(t, shards[1])
 }
 
 func TestBuilderFinishPublication(t *testing.T) {

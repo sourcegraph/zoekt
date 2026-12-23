@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1050,6 +1051,28 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 
 		if uint64(len(oldShards)) > options.DeltaShardNumberFallbackThreshold {
 			return nil, nil, nil, fmt.Errorf("number of existing shards (%d) > requested shard threshold (%d)", len(oldShards), options.DeltaShardNumberFallbackThreshold)
+		}
+	}
+
+	// A delta is computed from the first base shard's commits. After an interrupted
+	// shrink that can be an empty diff even though older shards still contain
+	// deleted files. Rebuild instead of stamping those shards with new commits.
+	for i := 1; i < len(oldShards); i++ {
+		var base *zoekt.Repository
+		if supplied := options.BuildOptions.DeltaBase; len(supplied) > 0 {
+			base = &supplied[i].Repository
+		} else {
+			repos, _, err := index.ReadMetadataPathAlive(oldShards[i])
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("reading delta base %q: %w", oldShards[i], err)
+			}
+			if len(repos) != 1 {
+				return nil, nil, nil, fmt.Errorf("expected one repository in delta base %q", oldShards[i])
+			}
+			base = repos[0]
+		}
+		if base.IndexOptions != existingRepository.IndexOptions || !slices.Equal(base.Branches, existingRepository.Branches) {
+			return nil, nil, nil, fmt.Errorf("inconsistent options or branch versions in delta base %q", oldShards[i])
 		}
 	}
 

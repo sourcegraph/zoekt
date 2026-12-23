@@ -475,6 +475,9 @@ func (r *reader) parseMetadata(metaData simpleSection, repoMetaData simpleSectio
 		}
 	}
 
+	if slices.Contains(repos, nil) {
+		return nil, nil, fmt.Errorf("null repository metadata in %s", r.r.Name())
+	}
 	if md.ID == "" {
 		if len(repos) == 0 {
 			return nil, nil, ErrEmptyShard

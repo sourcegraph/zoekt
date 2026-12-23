@@ -1501,6 +1501,184 @@ func TestIndexDeltaBasic(t *testing.T) {
 	}
 }
 
+func TestIndexGitRepo_DeltaAfterInterruptedShrink(t *testing.T) {
+	for _, n := range []int{2, 4} {
+		for _, supplied := range []bool{false, true} {
+			t.Run(fmt.Sprintf("shards=%d/supplied=%t", n, supplied), func(t *testing.T) {
+				testDeltaAfterInterruptedShrink(t, n, supplied)
+			})
+		}
+	}
+}
+
+func TestIndexGitRepo_DeltaInconsistentOptions(t *testing.T) {
+	testDeltaFallback(t, func(r *zoekt.Repository) { r.IndexOptions = "old" })
+}
+
+func TestIndexGitRepo_DeltaTombstonedSibling(t *testing.T) {
+	testDeltaFallback(t, func(r *zoekt.Repository) { r.Tombstone = true })
+}
+
+func testDeltaFallback(t *testing.T, change func(*zoekt.Repository)) {
+	t.Helper()
+	opts, shards := buildDeltaStack(t, 2)
+	repos, _, err := index.ReadMetadataPath(shards[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(repos[0])
+	tmp, meta, err := index.JsonMarshalRepoMetaTemp(shards[1], repos[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, meta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := opts.BuildOptions.FindAllShards(); len(got) != 1 {
+		t.Fatalf("expected full rebuild, got %v", got)
+	}
+}
+
+func TestIndexGitRepo_DeltaAcrossFeatureBump(t *testing.T) {
+	opts, shards := buildDeltaStack(t, 2)
+	for _, path := range shards {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := []byte(fmt.Sprintf(`"IndexFeatureVersion":%d`, index.FeatureVersion-1))
+		current := []byte(fmt.Sprintf(`"IndexFeatureVersion":%d`, index.FeatureVersion))
+		if len(old) != len(current) || !bytes.Contains(data, current) {
+			t.Fatal("cannot patch feature version in place")
+		}
+		if err := os.WriteFile(path, bytes.Replace(data, current, old, 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Dir(opts.RepoDir)
+	commitDeltaFile(t, dir, "c", "new")
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := opts.BuildOptions.FindAllShards(); len(got) != 3 {
+		t.Fatalf("expected delta on two older shards, got %v", got)
+	}
+}
+
+func commitDeltaFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, dir, "add", name)
+	testutil.RunGit(t, dir, "commit", "-m", name)
+}
+
+func buildDeltaStack(t *testing.T, n int) (Options, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "main")
+	opts := Options{
+		RepoDir:  filepath.Join(dir, ".git"),
+		Branches: []string{"main"},
+		BuildOptions: index.Options{
+			IndexDir:              t.TempDir(),
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			DisableCTags:          true,
+			ShardMax:              1024,
+		},
+	}
+	// A completed delta may have different shard IDs. Another commit with
+	// changed repository metadata should still stack on top of it.
+	names := []string{"a", "b", "c", "d"}[:n]
+	for i, name := range names {
+		opts.Incremental = i > 0
+		opts.BuildOptions.IsDelta = i > 0
+		opts.BuildOptions.RepositoryDescription.URL = "https://example.org/repo"
+		if i == 2 {
+			opts.BuildOptions.RepositoryDescription.URL += "-moved"
+		}
+		commitDeltaFile(t, dir, name, "oldneedle")
+		if _, err := IndexGitRepo(opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shards := opts.BuildOptions.FindAllShards()
+	if len(shards) != n {
+		t.Fatalf("expected %d shards after deltas, got %v", n, shards)
+	}
+	return opts, shards
+}
+
+func testDeltaAfterInterruptedShrink(t *testing.T, n int, supplied bool) {
+	opts, shards := buildDeltaStack(t, n)
+	dir := filepath.Dir(opts.RepoDir)
+	names := []string{"a", "b", "c", "d"}[:n]
+	if rebuilt, err := IndexGitRepo(opts); err != nil || rebuilt {
+		t.Errorf("completed delta: rebuilt=%t, err=%v", rebuilt, err)
+	}
+	testutil.RunGit(t, dir, append([]string{"rm"}, names...)...)
+	commitDeltaFile(t, dir, "new", "newneedle")
+	want := []string{"new:newneedle"}
+	fresh := opts
+	fresh.BuildOptions.IsDelta = false
+	fresh.BuildOptions.IndexDir = t.TempDir()
+	if _, err := IndexGitRepo(fresh); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupt publication after replacing zero, before retiring one.
+	if err := os.Rename(fresh.BuildOptions.FindAllShards()[0], shards[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(shards[0] + ".meta"); err != nil {
+		t.Fatal(err)
+	}
+	if supplied {
+		for _, path := range shards {
+			repos, _, err := index.ReadMetadataPath(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.BuildOptions.DeltaBase = append(opts.BuildOptions.DeltaBase, index.DeltaBaseShard{Path: path, Repository: *repos[0]})
+		}
+		// A supplied base need not be in shard number order.
+		if n == 4 {
+			slices.Reverse(opts.BuildOptions.DeltaBase)
+		}
+	}
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range shards[1:] {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("excess shard after retry: stat error = %v, want not exist", err)
+		}
+	}
+	if rebuilt, err := IndexGitRepo(opts); err != nil || rebuilt {
+		t.Errorf("second retry: rebuilt=%t, err=%v; want skip", rebuilt, err)
+	}
+	ss, err := search.NewDirectorySearcher(opts.BuildOptions.IndexDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	res, err := ss.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, file := range res.Files {
+		got = append(got, file.FileName+":"+string(file.Content))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("search after delta retry: got %v, want %v", got, want)
+	}
+}
+
 // A delta build of a repository that was merged into a compound shard must
 // fall back to a normal build instead of failing on every attempt.
 func TestIndexGitRepo_DeltaInCompoundShardFallsBack(t *testing.T) {
