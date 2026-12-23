@@ -103,12 +103,13 @@ func (q *Queue) Pop() (result QueueItem, ok bool) {
 	metricQueueLen.Set(float64(len(q.pq)))
 	metricQueueCap.Set(float64(len(q.items)))
 
-	dateAdded := item.dateAddedToQueue
+	// AddOrUpdate can still find this item in q.items after we unlock.
+	result = QueueItem{item.opts, item.dateAddedToQueue}
 	item.dateAddedToQueue = time.Unix(0, 0)
 
 	q.mu.Unlock()
 
-	return QueueItem{item.opts, dateAdded}, true
+	return result, true
 }
 
 // Len returns the number of items in the queue.
