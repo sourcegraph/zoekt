@@ -139,13 +139,13 @@ func main() {
 	}
 
 	if *deleteRepos {
-		if err := deleteStaleRepos(*dest, filter, repos); err != nil {
+		if err := deleteStaleRepos(*dest, filter, repos, *project); err != nil {
 			log.Fatalf("deleteStaleRepos: %v", err)
 		}
 	}
 }
 
-func deleteStaleRepos(destDir string, filter *gitindex.Filter, repos []bitbucketv1.Repository) error {
+func deleteStaleRepos(destDir string, filter *gitindex.Filter, repos []bitbucketv1.Repository, project string) error {
 	var baseURL string
 	if len(repos) > 0 {
 		baseURL = repos[0].Links.Self[0].Href
@@ -157,6 +157,11 @@ func deleteStaleRepos(destDir string, filter *gitindex.Filter, repos []bitbucket
 		return err
 	}
 	u.Path = ""
+	if project != "" {
+		// Only the repos of this project were listed. Use the key from the
+		// response, since the server ignores the case of the requested one.
+		u.Path = repos[0].Project.Key
+	}
 
 	names := map[string]struct{}{}
 	for _, r := range repos {
