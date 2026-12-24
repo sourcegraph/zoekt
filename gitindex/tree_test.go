@@ -273,6 +273,78 @@ func TestSubmoduleIndex(t *testing.T) {
 	}
 }
 
+// TestSubmoduleIndexMultipleBranches tests that a submodule file is indexed on
+// every branch that has it, not just on the last branch indexed.
+func TestSubmoduleIndexMultipleBranches(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	if err := createSubmoduleRepo(dir); err != nil {
+		t.Fatalf("createSubmoduleRepo: %v", err)
+	}
+
+	// other pins the same submodule commit as master. changed pins a commit
+	// that modifies bfile and leaves bsymlink alone.
+	script := `
+cd bdir
+echo bcont-changed > bfile
+git commit -qam changed
+git push -q ../gerrit.googlesource.com/bdir.git master
+
+cd ../adir
+git branch other
+git checkout -q -b changed
+git update-index --cacheinfo 160000,$(git -C ../bdir rev-parse HEAD),bname
+git commit -qm "bump bname"
+git push -q ../gerrit.googlesource.com/adir.git other changed
+`
+	cmd := exec.Command("/bin/sh", "-euxc", script)
+	cmd.Dir = dir
+	cmd.Env = testutil.GitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("script: %v\n%s", err, out)
+	}
+
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:      filepath.Join(dir, "gerrit.googlesource.com", "adir.git"),
+		BuildOptions: index.Options{IndexDir: indexDir, DisableCTags: true},
+		BranchPrefix: "refs/heads/",
+		Branches:     []string{"master", "other", "changed"},
+		Submodules:   true,
+		RepoCacheDir: dir,
+	}
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatalf("IndexGitRepo: %v", err)
+	}
+
+	searcher, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal("NewDirectorySearcher", err)
+	}
+	defer searcher.Close()
+
+	results, err := searcher.Search(context.Background(),
+		&query.Substring{Pattern: "bname/", FileName: true},
+		&zoekt.SearchOptions{Whole: true})
+	if err != nil {
+		t.Fatal("Search", err)
+	}
+	got := map[string][]string{}
+	for _, f := range results.Files {
+		got[f.FileName+": "+strings.TrimSpace(string(f.Content))] = f.Branches
+	}
+	want := map[string][]string{
+		"bname/bfile: bcont":         {"master", "other"},
+		"bname/bfile: bcont-changed": {"changed"},
+		"bname/bsymlink: bfile":      {"master", "other", "changed"},
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Fatalf("-want, +got %s\n", d)
+	}
+}
+
 func TestSubmoduleIndexWithoutRepocache(t *testing.T) {
 	t.Parallel()
 
