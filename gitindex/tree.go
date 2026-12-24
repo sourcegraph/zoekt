@@ -185,11 +185,19 @@ func (rw *RepoWalker) handleSubmodule(p string, id *plumbing.Hash, branch string
 		return err
 	}
 	for k, repo := range sw.Files {
-		rw.Files[fileKey{
+		key := fileKey{
 			SubRepoPath: path.Join(p, k.SubRepoPath),
 			Path:        k.Path,
 			ID:          k.ID,
-		}] = repo
+		}
+		// Each branch walks the submodule separately, so keep the branches
+		// already recorded for this file.
+		if existing, ok := rw.Files[key]; ok {
+			existing.Branches = append(existing.Branches, repo.Branches...)
+			rw.Files[key] = existing
+		} else {
+			rw.Files[key] = repo
+		}
 	}
 	for k, v := range subVersions {
 		subRepoVersions[path.Join(p, k)] = v
