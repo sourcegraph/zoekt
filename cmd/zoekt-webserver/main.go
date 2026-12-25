@@ -273,9 +273,15 @@ func main() {
 		slog.Info("custom watchdog error count", "count", watchdogErrCount)
 	}
 
-	watchdogAddr := "http://" + *listen
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	addr := serverAddress(*listen, ln.Addr().(*net.TCPAddr))
+
+	watchdogAddr := "http://" + addr
 	if *sslCert != "" || *sslKey != "" {
-		watchdogAddr = "https://" + *listen
+		watchdogAddr = "https://" + addr
 	}
 	watchdogAddr += "/healthz"
 
@@ -291,23 +297,23 @@ func main() {
 	handler = corsHandler(handler, *corsOrigin)
 
 	srv := &http.Server{
-		Addr:      *listen,
+		Addr:      addr,
 		Handler:   handler,
 		Protocols: grpcutil.Protocols(),
 	}
 
 	go func() {
-		logging.Scoped(slog.Default(), "server").Info("starting server", slog.String("address", *listen))
+		logging.Scoped(slog.Default(), "server").Info("starting server", slog.String("address", addr))
 		var err error
 		if *sslCert != "" || *sslKey != "" {
-			err = srv.ListenAndServeTLS(*sslCert, *sslKey)
+			err = srv.ServeTLS(ln, *sslCert, *sslKey)
 		} else {
-			err = srv.ListenAndServe()
+			err = srv.Serve(ln)
 		}
 
 		if !errors.Is(err, http.ErrServerClosed) {
 			// Fatal otherwise shutdownOnSignal will block
-			log.Fatalf("ListenAndServe: %v", err)
+			log.Fatalf("Serve: %v", err)
 		}
 	}()
 
@@ -393,6 +399,16 @@ func shutdownOnSignal(srv *http.Server) error {
 
 	slog.Info("shutting down")
 	return srv.Shutdown(ctx)
+}
+
+// serverAddress preserves the configured host but uses the port selected by
+// the OS when -listen requests an ephemeral port.
+func serverAddress(configured string, bound *net.TCPAddr) string {
+	host, _, err := net.SplitHostPort(configured)
+	if err != nil {
+		return bound.String()
+	}
+	return net.JoinHostPort(host, strconv.Itoa(bound.Port))
 }
 
 func watchdogOnce(ctx context.Context, client *http.Client, addr string) error {
