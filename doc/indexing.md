@@ -44,6 +44,30 @@ The *Community.git* repository can then be indexed with `zoekt-git-index`
 zoekt-git-index -branches main -index /data/index -repo_cache /data/repos Community.git
 ```
 
+# Indexing with limited memory
+
+If `zoekt-git-index` runs out of memory, try building one shard at a time
+and reducing the amount of input buffered per shard. For example, to
+rebuild an existing index with a 16 MiB threshold:
+
+```sh
+zoekt-git-index -index /data/index -incremental=false \
+  -parallelism 1 -shard_limit 16777216 /path/to/repo
+```
+
+* `-parallelism` controls concurrent shard builds (default 4). Lowering it
+  can reduce peak memory at the cost of indexing throughput.
+* `-shard_limit` sets a threshold in bytes (default 100 MiB). The builder
+  checks it after adding each document. Smaller thresholds can produce
+  more shards without lowering the per-file size limit (`-file_limit`).
+  The threshold does not cap memory use or the size of the index on disk.
+* `-incremental=false` forces a rebuild. Changing only the shard threshold
+  or parallelism can otherwise leave an unchanged repository's index as is.
+
+If you also set [`GOMEMLIMIT`](https://go.dev/doc/gc-guide#Memory_limit),
+leave room for Git and other processes in the container. This is a soft
+limit on memory managed by the Go runtime.
+
 # Cat-file and partial clones
 
 `zoekt-git-index` reads blobs from the main repository through a pipelined
