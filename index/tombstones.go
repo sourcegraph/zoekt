@@ -22,35 +22,37 @@ func UnsetTombstone(shardPath string, repoID uint32) error {
 }
 
 func setTombstone(shardPath string, repoID uint32, tombstone bool) error {
-	var repos []*zoekt.Repository
-	var err error
+	return WithMetaLock(shardPath, func() error {
+		var repos []*zoekt.Repository
+		var err error
 
-	if mockRepos != nil {
-		repos = mockRepos
-	} else {
-		repos, _, err = ReadMetadataPath(shardPath)
+		if mockRepos != nil {
+			repos = mockRepos
+		} else {
+			repos, _, err = ReadMetadataPath(shardPath)
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, repo := range repos {
+			if repo.ID == repoID {
+				repo.Tombstone = tombstone
+			}
+		}
+
+		tempPath, finalPath, err := JsonMarshalRepoMetaTemp(shardPath, repos)
 		if err != nil {
 			return err
 		}
-	}
 
-	for _, repo := range repos {
-		if repo.ID == repoID {
-			repo.Tombstone = tombstone
+		err = os.Rename(tempPath, finalPath)
+		if err != nil {
+			os.Remove(tempPath)
 		}
-	}
 
-	tempPath, finalPath, err := JsonMarshalRepoMetaTemp(shardPath, repos)
-	if err != nil {
 		return err
-	}
-
-	err = os.Rename(tempPath, finalPath)
-	if err != nil {
-		os.Remove(tempPath)
-	}
-
-	return err
+	})
 }
 
 // JsonMarshalRepoMetaTemp writes the json encoding of the given repository metadata to a temporary file
