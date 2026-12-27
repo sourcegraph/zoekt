@@ -141,13 +141,13 @@ func TestSearchTypeRepoReportsCrashes(t *testing.T) {
 	ss.replace(map[string]zoekt.Searcher{"key-1": shardtest.Searcher(t, b)})
 	// replace calls List on the shard, which crashSearcher does not survive,
 	// so add it to the ranked shards directly.
-	ss.ranked.Store([]*rankedShard{
-		ss.getLoaded().shards[0],
+	ss.ranked.Store(newRankedShards([]*rankedShard{
+		ss.getLoaded().ranked.shards[0],
 		{
 			Searcher: &crashSearcher{},
 			repos:    []*zoekt.Repository{{ID: 2, Name: "crashrepo"}},
 		},
-	})
+	}))
 	ss.markReady()
 
 	searcher := &typeRepoSearcher{ss}
@@ -210,7 +210,7 @@ func TestSearchTypeRepoMaxWallTime(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			shard := &deadlineSearcher{}
 			ss := newShardedSearcher(1)
-			ss.ranked.Store([]*rankedShard{{Searcher: shard}})
+			ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: shard}}))
 
 			if err := tc.search(&typeRepoSearcher{ss}); err != nil {
 				t.Fatal(err)
@@ -228,7 +228,7 @@ func TestSearchTypeRepoMaxWallTime(t *testing.T) {
 // time, like the search itself would be.
 func TestSearchTypeRepoShedding(t *testing.T) {
 	ss := newShardedSearcher(1)
-	ss.ranked.Store([]*rankedShard{{Searcher: &deadlineSearcher{}}})
+	ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: &deadlineSearcher{}}}))
 	for _, class := range []zoekt.SchedulingClass{zoekt.SchedulingClassInteractive, zoekt.SchedulingClassBatch} {
 		proc, err := ss.sched.Acquire(context.Background(), class)
 		if err != nil {
@@ -258,7 +258,7 @@ func TestSearchTypeRepoSchedulingClass(t *testing.T) {
 	sched := &recordingScheduler{}
 	ss := newShardedSearcher(1)
 	ss.sched = sched
-	ss.ranked.Store([]*rankedShard{{Searcher: &deadlineSearcher{}}})
+	ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: &deadlineSearcher{}}}))
 	searcher := &typeRepoSearcher{ss}
 	opts := &zoekt.SearchOptions{SchedulingClass: zoekt.SchedulingClassBatch}
 

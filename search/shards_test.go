@@ -132,7 +132,7 @@ func TestSearchShedding(t *testing.T) {
 	// held, and a func to release them.
 	saturated := func(t *testing.T) (*shardedSearcher, func()) {
 		ss := newShardedSearcher(1)
-		ss.ranked.Store([]*rankedShard{{Searcher: &deadlineSearcher{}}})
+		ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: &deadlineSearcher{}}}))
 		var procs []*process
 		for _, class := range []zoekt.SchedulingClass{interactive, batch} {
 			proc, err := ss.sched.Acquire(context.Background(), class)
@@ -198,7 +198,7 @@ func TestSearchShedding(t *testing.T) {
 func TestMaxWallTimeIncludesQueueWait(t *testing.T) {
 	shard := &deadlineSearcher{}
 	ss := newShardedSearcher(1)
-	ss.ranked.Store([]*rankedShard{{Searcher: shard}})
+	ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: shard}}))
 
 	holder, err := ss.sched.Acquire(context.Background(), zoekt.SchedulingClassInteractive)
 	if err != nil {
@@ -256,7 +256,7 @@ func TestCrashResilience(t *testing.T) {
 	defer func() { shardRecoveryLogger = oldShardRecoveryLogger }()
 
 	ss := newShardedSearcher(2)
-	ss.ranked.Store([]*rankedShard{{Searcher: &crashSearcher{}}})
+	ss.ranked.Store(newRankedShards([]*rankedShard{{Searcher: &crashSearcher{}}}))
 	if ss.Ready() {
 		t.Fatal("new sharded searcher is ready before its initial load")
 	}
@@ -453,7 +453,7 @@ func TestShardedSearcher_Ranking(t *testing.T) {
 	}
 
 	var have []string
-	for _, s := range ss.getLoaded().shards {
+	for _, s := range ss.getLoaded().ranked.shards {
 		for _, r := range s.repos {
 			have = append(have, r.Name)
 		}
@@ -1841,7 +1841,7 @@ func TestSelectRepoSetUsesEveryRepoFilter(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, gotQ := selectRepoSet(shards, tc.q)
+			got, gotQ := selectRepoSet(newRankedShards(shards), tc.q)
 			if len(got) != 1 || got[0].repos[0].ID != target {
 				t.Fatalf("%s: selected %d shards, want only the shard of repo %d", tc.q, len(got), target)
 			}
@@ -1876,5 +1876,38 @@ func TestSelectRepoSetUsesEveryRepoFilter(t *testing.T) {
 	}
 	if got := searches.Load(); got != 1 {
 		t.Fatalf("searched %d of %d shards, want 1", got, n)
+	}
+}
+
+// BenchmarkSelectRepoSetOneRepo selects the shard of one repository among
+// many single-repository shards, as a List or hybrid search for one
+// repository does.
+func BenchmarkSelectRepoSetOneRepo(b *testing.B) {
+	const n = 100_000
+	shards := make([]*rankedShard, n)
+	for i := range shards {
+		shards[i] = &rankedShard{repos: []*zoekt.Repository{{ID: uint32(i + 1)}}}
+	}
+	ranked := newRankedShards(shards)
+	repoIDs := query.NewRepoIDs(n / 2)
+	head := &query.BranchesRepos{List: []query.BranchRepos{{Branch: "HEAD", Repos: roaring.BitmapOf(n / 3)}}}
+	sub := &query.Substring{Pattern: "needle"}
+
+	for _, tc := range []struct {
+		name string
+		q    query.Q
+	}{
+		{"RepoIDs", repoIDs},
+		{"BranchesRepos", query.NewAnd(head, sub)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var got []*rankedShard
+			for b.Loop() {
+				got, _ = selectRepoSet(ranked, tc.q)
+			}
+			if len(got) != 1 {
+				b.Fatalf("selected %d shards, want 1", len(got))
+			}
+		})
 	}
 }
