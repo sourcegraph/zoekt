@@ -2065,6 +2065,183 @@ func TestIndexGitRepoContextCanceled(t *testing.T) {
 	}
 }
 
+// A folder on one branch can be a file, symlink or submodule on another. A
+// delta build that changes a file in the folder must not need a normal build.
+func TestIndexDeltaFolderIsNotAFolderOnOtherBranch(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		add  func(t *testing.T, repoDir string)
+		want []string
+	}{{
+		name: "file",
+		add: func(t *testing.T, repoDir string) {
+			if err := os.WriteFile(filepath.Join(repoDir, "docs"), []byte("moved"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			testutil.RunGit(t, repoDir, "add", "docs")
+		},
+		want: []string{"docs/a.txt=new [main]", "docs=moved [release]", "kept.txt=kept [main release]"},
+	}, {
+		name: "symlink",
+		add: func(t *testing.T, repoDir string) {
+			if err := os.Symlink("kept.txt", filepath.Join(repoDir, "docs")); err != nil {
+				t.Fatal(err)
+			}
+			testutil.RunGit(t, repoDir, "add", "docs")
+		},
+		want: []string{"docs/a.txt=new [main]", "docs=kept.txt [release]", "kept.txt=kept [main release]"},
+	}, {
+		name: "submodule",
+		add: func(t *testing.T, repoDir string) {
+			commit := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", "HEAD"))
+			testutil.RunGit(t, repoDir, "update-index", "--add", "--cacheinfo", "160000,"+commit+",docs")
+		},
+		want: []string{"docs/a.txt=new [main]", "kept.txt=kept [main release]"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			repoDir := t.TempDir()
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(repoDir, name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testutil.RunGit(t, repoDir, "init", "-b", "main")
+			write("kept.txt", "kept")
+			testutil.RunGit(t, repoDir, "add", "-A")
+			testutil.RunGit(t, repoDir, "commit", "-m", "base")
+			testutil.RunGit(t, repoDir, "switch", "-c", "release")
+			tc.add(t, repoDir)
+			testutil.RunGit(t, repoDir, "commit", "-m", "docs is not a folder")
+			testutil.RunGit(t, repoDir, "switch", "-f", "main")
+			// Git leaves the folder of a submodule behind.
+			if err := os.RemoveAll(filepath.Join(repoDir, "docs")); err != nil {
+				t.Fatal(err)
+			}
+			write("docs/a.txt", "old")
+			testutil.RunGit(t, repoDir, "add", "-A")
+			testutil.RunGit(t, repoDir, "commit", "-m", "docs is a folder")
+
+			indexDir := t.TempDir()
+			opts := func(delta bool) Options {
+				buildOptions := index.Options{
+					IndexDir:              indexDir,
+					RepositoryDescription: zoekt.Repository{Name: "repository"},
+					IsDelta:               delta,
+				}
+				buildOptions.SetDefaults()
+				return Options{RepoDir: filepath.Join(repoDir, ".git"), BuildOptions: buildOptions, Branches: []string{"main", "release"}}
+			}
+			if _, err := IndexGitRepo(opts(false)); err != nil {
+				t.Fatalf("IndexGitRepo: %v", err)
+			}
+
+			write("docs/a.txt", "new")
+			testutil.RunGit(t, repoDir, "commit", "-a", "-m", "change")
+
+			normalBuildCalled := false
+			if _, err := indexGitRepo(context.Background(), opts(true), gitIndexConfig{
+				prepareNormalBuild: func(options Options, repository *git.Repository) (map[fileKey]BlobLocation, map[string]map[string]plumbing.Hash, error) {
+					normalBuildCalled = true
+					return prepareNormalBuild(options, repository)
+				},
+			}); err != nil {
+				t.Fatalf("IndexGitRepo: %v", err)
+			}
+			if normalBuildCalled {
+				t.Error("fell back to a normal build")
+			}
+
+			ss, err := search.NewDirectorySearcher(indexDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			result, err := ss.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, f := range result.Files {
+				got = append(got, fmt.Sprintf("%s=%s %v", f.FileName, f.Content, f.Branches))
+			}
+			sort.Strings(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got documents %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFindFileEntry(t *testing.T) {
+	t.Parallel()
+
+	repoDir := t.TempDir()
+	testutil.RunGit(t, repoDir, "init", "-b", "main")
+	for _, name := range []string{"file", "dir/sub/file", "missing/sub/file"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(repoDir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.RunGit(t, repoDir, "add", "-A")
+	testutil.RunGit(t, repoDir, "commit", "-m", "files")
+
+	// Drop the tree of one folder, as in a clone that filters out trees.
+	id := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", "HEAD:missing/sub"))
+	if err := os.Remove(filepath.Join(repoDir, ".git", "objects", id[:2], id[2:])); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := git.PlainOpen(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := getCommit(repo, "", "HEAD", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		want    bool
+		wantErr bool
+	}{
+		{name: "file", want: true},
+		{name: "dir/sub/file", want: true},
+		{name: "dir/sub"},
+		{name: "other"},
+		{name: "other/file"},
+		{name: "dir/other/file"},
+		{name: "file/a"},
+		{name: "file/a/b/c"},
+		{name: "dir/sub/file/a/b"},
+		{name: "missing/sub/file", wantErr: true},
+		{name: "missing/sub/file/a", wantErr: true},
+	} {
+		entry, err := findFileEntry(tree, tc.name)
+		if gotErr := err != nil; gotErr != tc.wantErr {
+			t.Errorf("%s: got error %v, want error %t", tc.name, err, tc.wantErr)
+		}
+		if got := entry != nil; got != tc.want {
+			t.Errorf("%s: got entry %v, want entry %t", tc.name, entry, tc.want)
+		}
+	}
+}
+
 // A delta build must not index paths that the repository's ignore file
 // excludes. A normal build skips them, so a later change to such a file must
 // not make it searchable.
