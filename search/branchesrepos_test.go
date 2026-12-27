@@ -121,14 +121,22 @@ func assertSelectRepoSetBranchesRepos(t *testing.T, name string, shards []*ranke
 
 	snapshots := snapshotBranchesRepos(q)
 	want := matchingBranchesReposShards(shards, q)
-	got, gotQuery := selectRepoSet(shards, q)
 
-	if len(got) != len(want) {
-		t.Fatalf("%s: selected %d shards, want %d", name, len(got), len(want))
+	// Selection must not depend on whether it looks up shards in the index
+	// or visits every shard.
+	scanned, scannedQuery := selectRepoSet(&rankedShards{shards: shards}, q)
+	got, gotQuery := selectRepoSet(newRankedShards(shards), q)
+	if gotQuery.String() != scannedQuery.String() {
+		t.Fatalf("%s: indexed selection simplified the query to %s, scanning to %s", name, gotQuery, scannedQuery)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("%s: selected shard %d = %p, want %p", name, i, got[i], want[i])
+	for path, got := range map[string][]*rankedShard{"indexed": got, "scanned": scanned} {
+		if len(got) != len(want) {
+			t.Fatalf("%s: %s selection selected %d shards, want %d", name, path, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: %s selection selected shard %d = %p, want %p", name, path, i, got[i], want[i])
+			}
 		}
 	}
 	assertBranchesReposUnchanged(t, name, q, snapshots)
@@ -270,11 +278,26 @@ func TestSelectRepoSetBranchesReposDifferential(t *testing.T) {
 			shardCount = branchesReposBenchmarkBranches + 1 + random.IntN(branchesReposBenchmarkBranches)
 		}
 
+		// Sparse cases request few enough repositories to select shards
+		// through the index.
+		density := 4
+		if testCase%2 == 1 {
+			density = 64
+		}
+
 		shards, ids := newBranchesReposShards(shardCount, 1+random.IntN(branchesReposBenchmarkRepos))
+		// A repository can span several shards.
+		for shard := 1; shard < shardCount; shard++ {
+			if random.IntN(8) == 0 {
+				other := random.IntN(shard)
+				shards[shard].repos[0] = &zoekt.Repository{ID: ids[other][0]}
+				ids[shard][0] = ids[other][0]
+			}
+		}
 		q := newBranchesReposQuery(branches)
 		for _, shardIDs := range ids {
 			for _, id := range shardIDs {
-				if random.IntN(4) == 0 {
+				if random.IntN(density) == 0 {
 					addBranchesReposIDs(q, random.IntN(branches), []uint32{id})
 				}
 			}
@@ -297,9 +320,10 @@ func TestSelectRepoSetBranchesReposDifferential(t *testing.T) {
 func benchmarkSelectRepoSetBranchesRepos(b *testing.B, shards []*rankedShard, q query.Q, wantShards int) {
 	b.Helper()
 
+	ranked := newRankedShards(shards)
 	var filtered []*rankedShard
 	for b.Loop() {
-		filtered, _ = selectRepoSet(shards, q)
+		filtered, _ = selectRepoSet(ranked, q)
 	}
 
 	if got := len(filtered); got != wantShards {

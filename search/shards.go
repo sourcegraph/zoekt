@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.uber.org/atomic"
@@ -195,12 +196,96 @@ type rankedShard struct {
 	repos []*zoekt.Repository
 }
 
+// rankedShards is the loaded shards sorted by decreasing rank, with an index
+// from repository ID to the shards that list it. It must not be mutated.
+type rankedShards struct {
+	shards []*rankedShard
+
+	// shardOf maps a repository ID to the position in shards of the first
+	// shard that lists it, and moreShardsOf to the positions of the others, if
+	// any. shardOf holds no pointers, so the garbage collector need not scan
+	// it. shardOf is nil if the index was not built.
+	shardOf      map[uint32]int32
+	moreShardsOf map[uint32][]int32
+
+	// unlisted holds the positions of the shards whose repos are unknown,
+	// which every repository filter has to keep.
+	unlisted []int32
+}
+
+func newRankedShards(shards []*rankedShard) *rankedShards {
+	r := &rankedShards{
+		shards:       shards,
+		shardOf:      make(map[uint32]int32, len(shards)),
+		moreShardsOf: map[uint32][]int32{},
+	}
+	for i, shard := range shards {
+		if shard.repos == nil {
+			r.unlisted = append(r.unlisted, int32(i))
+			continue
+		}
+		for _, repo := range shard.repos {
+			if _, ok := r.shardOf[repo.ID]; ok {
+				r.moreShardsOf[repo.ID] = append(r.moreShardsOf[repo.ID], int32(i))
+			} else {
+				r.shardOf[repo.ID] = int32(i)
+			}
+		}
+	}
+	return r
+}
+
+// useIndexFor reports whether looking up cardinality repository IDs in the
+// index is cheaper than visiting every shard. A lookup costs several times
+// more than checking a shard whose repositories are in the CPU cache, so the
+// index only pays off for sets much smaller than the number of shards.
+func (r *rankedShards) useIndexFor(cardinality uint64) bool {
+	return r.shardOf != nil && cardinality <= uint64(len(r.shards))/8
+}
+
+// candidates returns, in rank order, the shards that list a repository that
+// q, a RepoIDs or BranchesRepos query, matches, and the unlisted shards.
+func (r *rankedShards) candidates(q query.Q) []*rankedShard {
+	var sets []*roaring.Bitmap
+	switch q := q.(type) {
+	case *query.RepoIDs:
+		sets = []*roaring.Bitmap{q.Repos}
+	case *query.BranchesRepos:
+		for _, br := range q.List {
+			sets = append(sets, br.Repos)
+		}
+	}
+	var positions roaring.Bitmap
+	for _, set := range sets {
+		it := set.Iterator()
+		for it.HasNext() {
+			id := it.Next()
+			p, ok := r.shardOf[id]
+			if !ok {
+				continue
+			}
+			positions.Add(uint32(p))
+			for _, p := range r.moreShardsOf[id] {
+				positions.Add(uint32(p))
+			}
+		}
+	}
+	for _, p := range r.unlisted {
+		positions.Add(uint32(p))
+	}
+	shards := make([]*rankedShard, 0, positions.GetCardinality())
+	it := positions.Iterator()
+	for it.HasNext() {
+		shards = append(shards, r.shards[it.Next()])
+	}
+	return shards
+}
+
 // loaded stores the state we compute when updating the state of shards from
 // disk.
 type loaded struct {
-	// shards is the currently loaded shards sorted by decreasing rank and
-	// should not be mutated.
-	shards []*rankedShard
+	// ranked is the currently loaded shards.
+	ranked *rankedShards
 
 	// ready is true if sharded searcher has finished loading all initial
 	// shards on startup.
@@ -689,10 +774,10 @@ func selectBranchesReposDirect(shards []*rankedShard, branches []query.BranchRep
 	return filtered, filteredAll
 }
 
-func selectRepoSet(shards []*rankedShard, q query.Q) ([]*rankedShard, query.Q) {
+func selectRepoSet(ranked *rankedShards, q query.Q) ([]*rankedShard, query.Q) {
 	and, ok := q.(*query.And)
 	if ok {
-		return doSelectRepoSet(shards, and)
+		return doSelectRepoSet(ranked, and)
 	}
 
 	// We have queries which look like (reposet ...) and we want to do the same
@@ -700,11 +785,11 @@ func selectRepoSet(shards []*rankedShard, q query.Q) ([]*rankedShard, query.Q) {
 	// on the return value call Simplify to unwrap. In particular this is
 	// important for List calls.
 	and = &query.And{Children: []query.Q{q}}
-	shards, q = doSelectRepoSet(shards, and)
+	shards, q := doSelectRepoSet(ranked, and)
 	return shards, query.Simplify(q)
 }
 
-func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, query.Q) {
+func doSelectRepoSet(ranked *rankedShards, and *query.And) ([]*rankedShard, query.Q) {
 	// (and (reposet ...) (q))
 	// (and true (q)) with a filtered shards
 	// (and false) // noop
@@ -731,12 +816,21 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 	// Every repository filter narrows the shards further, since all children of
 	// an And must match. Filters that match every repository of the remaining
 	// shards are replaced in a copy of the query.
+	shards := ranked.shards
+	// index is ranked while shards is every loaded shard. Until a filter
+	// narrows shards, a filter by repository IDs can look up the shards it
+	// may match instead of visiting every shard.
+	index := ranked
 	var simplified *query.And
 	for i, c := range and.Children {
 		var setSize int
 		var hasRepos func([]*zoekt.Repository) (bool, bool)
 		var branchesForSelector []query.BranchRepos
 		var branchesCardinality uint64
+		// byIDs is whether c filters by repository IDs, and idsCardinality
+		// the number of IDs, which may count an ID more than once.
+		var byIDs bool
+		var idsCardinality uint64
 		switch setQuery := c.(type) {
 		case *query.RepoSet:
 			setSize = len(setQuery.Set)
@@ -745,6 +839,8 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 			})
 		case *query.RepoIDs:
 			setSize = int(setQuery.Repos.GetCardinality())
+			byIDs = true
+			idsCardinality = uint64(setSize)
 			hasRepos = hasReposForPredicate(func(repo *zoekt.Repository) bool {
 				return setQuery.Repos.Contains(repo.ID)
 			})
@@ -754,6 +850,7 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 				return setQuery.Regexp.MatchString(repo.Name)
 			})
 		case *query.BranchesRepos:
+			byIDs = true
 			if len(setQuery.List) == 0 {
 				hasRepos = hasReposForPredicate(func(*zoekt.Repository) bool { return false })
 				break
@@ -771,6 +868,8 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 					onlyBranch = branch
 				}
 			}
+
+			idsCardinality = cardinality
 
 			if nonEmptyBranches == 1 {
 				repos := setQuery.List[onlyBranch].Repos
@@ -800,6 +899,11 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 			})
 		default:
 			continue
+		}
+
+		if index != nil && byIDs && index.useIndexFor(idsCardinality) {
+			shards = index.candidates(c)
+			index = nil
 		}
 
 		// setSize may be larger than the number of shards we have. The size of
@@ -839,6 +943,7 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 			return filtered, and
 		}
 		shards = filtered
+		index = nil
 
 		// We can't simplify this filter since we are searching shards which
 		// contain repos it excludes.
@@ -917,7 +1022,7 @@ func (ss *shardedSearcher) Search(ctx context.Context, q query.Q, opts *zoekt.Se
 	start = time.Now()
 
 	loaded := ss.getLoaded()
-	done, err := streamSearch(ctx, proc, q, opts, loaded.shards, collectSender)
+	done, err := streamSearch(ctx, proc, q, opts, loaded.ranked, collectSender)
 	defer done()
 	if err != nil {
 		return nil, err
@@ -965,7 +1070,7 @@ func (ss *shardedSearcher) StreamSearch(ctx context.Context, q query.Q, opts *zo
 	tr.LazyPrintf("acquired process")
 
 	loaded := ss.getLoaded()
-	shards := loaded.shards
+	shards := loaded.ranked.shards
 
 	maxPendingPriority := math.Inf(-1)
 	if len(shards) > 0 {
@@ -1007,7 +1112,7 @@ func (ss *shardedSearcher) StreamSearch(ctx context.Context, q query.Q, opts *zo
 
 	sender, flush := newFlushCollectSender(opts, sender, start)
 
-	done, err := streamSearch(ctx, proc, q, opts, shards, sender)
+	done, err := streamSearch(ctx, proc, q, opts, loaded.ranked, sender)
 
 	// Even though streaming is done, we may have results sitting in a buffer we
 	// need to flush. So we need to send those before calling done.
@@ -1051,7 +1156,7 @@ func schedulingClass(opts *zoekt.SearchOptions) zoekt.SchedulingClass {
 // collector can't see. Calling done informs the garbage collector it is free
 // to collect those shards. The caller must call copyFiles on any
 // SearchResults it returns/streams out before calling done.
-func streamSearch(ctx context.Context, proc *process, q query.Q, opts *zoekt.SearchOptions, shards []*rankedShard, sender zoekt.Sender) (done func(), err error) {
+func streamSearch(ctx context.Context, proc *process, q query.Q, opts *zoekt.SearchOptions, ranked *rankedShards, sender zoekt.Sender) (done func(), err error) {
 	tr, ctx := trace.New(ctx, "shardedSearcher.streamSearch", "")
 	overallStart := time.Now()
 	metricSearchRunning.Inc()
@@ -1068,10 +1173,11 @@ func streamSearch(ctx context.Context, proc *process, q query.Q, opts *zoekt.Sea
 	}()
 
 	// Select the subset of shards that we will search over for the given query.
+	var shards []*rankedShard
 	{
-		beforeLen := len(shards)
+		beforeLen := len(ranked.shards)
 		beforeQ := q
-		shards, q = selectRepoSet(shards, q)
+		shards, q = selectRepoSet(ranked, q)
 		tr.LazyPrintf("selectRepoSet shards=%d->%d q=%s->%s", beforeLen, len(shards), beforeQ, q)
 	}
 
@@ -1411,7 +1517,6 @@ func (ss *shardedSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 	tr.LazyPrintf("acquired process")
 
 	loaded := ss.getLoaded()
-	shards := loaded.shards
 
 	// Setup what we return now, since we may short circuit if there are no
 	// shards to search.
@@ -1429,10 +1534,11 @@ func (ss *shardedSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 	// PERF: Select the subset of shards that we will search over for the given
 	// query. A common List query only asks for a specific repo, so this is an
 	// important optimization.
+	var shards []*rankedShard
 	{
-		beforeLen := len(shards)
+		beforeLen := len(loaded.ranked.shards)
 		beforeQ := q
-		shards, q = selectRepoSet(shards, q)
+		shards, q = selectRepoSet(loaded.ranked, q)
 		tr.LazyPrintf("selectRepoSet shards=%d->%d q=%s->%s", beforeLen, len(shards), beforeQ, q)
 	}
 
@@ -1527,9 +1633,12 @@ func (s *shardedSearcher) getLoaded() loaded {
 	ready := s.ready.Load()
 	// ranked is loaded after ready to avoid a race were ready is true but
 	// ranked is still not the final set of shards.
-	ranked, _ := s.ranked.Load().([]*rankedShard)
+	ranked, _ := s.ranked.Load().(*rankedShards)
+	if ranked == nil {
+		ranked = &rankedShards{}
+	}
 	return loaded{
-		shards: ranked,
+		ranked: ranked,
 		ready:  ready,
 	}
 }
@@ -1650,7 +1759,7 @@ func (s *shardedSearcher) replace(shards map[string]zoekt.Searcher) {
 		return ranked[i].repos[0].Name < ranked[j].repos[0].Name
 	})
 
-	s.ranked.Store(ranked)
+	s.ranked.Store(newRankedShards(ranked))
 
 	metricShardsLoaded.Set(float64(len(ranked)))
 }
