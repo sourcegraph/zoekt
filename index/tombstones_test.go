@@ -60,6 +60,96 @@ func TestSetTombstone(t *testing.T) {
 	isAlive([]bool{false, true, true})
 }
 
+func TestSetTombstoneConcurrent(t *testing.T) {
+	prevMock := mockRepos
+	mockRepos = nil
+	t.Cleanup(func() { mockRepos = prevMock })
+
+	const nRepos = 32
+	srcDir := t.TempDir()
+	var shardPaths []string
+	for i := range nRepos {
+		opts := Options{
+			IndexDir: srcDir,
+			RepositoryDescription: zoekt.Repository{
+				ID:       uint32(i + 1),
+				Name:     fmt.Sprintf("repo-%02d", i+1),
+				Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "v1"}},
+			},
+			DisableCTags: true,
+		}
+		opts.SetDefaults()
+		b, err := NewBuilder(opts)
+		if err != nil {
+			t.Fatalf("NewBuilder(%d): %v", i, err)
+		}
+		if err := b.AddFile("a.txt", []byte(fmt.Sprintf("hello repo %d", i+1))); err != nil {
+			t.Fatalf("AddFile(%d): %v", i, err)
+		}
+		if err := b.Finish(); err != nil {
+			t.Fatalf("Finish(%d): %v", i, err)
+		}
+		shardPaths = append(shardPaths, opts.FindAllShards()...)
+	}
+
+	var indexFiles []IndexFile
+	for _, fn := range shardPaths {
+		f, err := os.Open(fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ix, err := NewIndexFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ix.Close)
+		indexFiles = append(indexFiles, ix)
+	}
+
+	compoundDir := t.TempDir()
+	tmpFn, dstFn, err := Merge(compoundDir, indexFiles...)
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if err := os.Rename(tmpFn, dstFn); err != nil {
+		t.Fatalf("Rename compound shard: %v", err)
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, nRepos)
+	for i := range nRepos {
+		id := uint32(i + 1)
+		go func() {
+			<-start
+			errCh <- SetTombstone(dstFn, id)
+		}()
+	}
+	close(start)
+
+	for range nRepos {
+		if err := <-errCh; err != nil {
+			t.Fatalf("SetTombstone failed: %v", err)
+		}
+	}
+
+	got, _, err := ReadMetadataPath(dstFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != nRepos {
+		t.Fatalf("got %d repos, want %d", len(got), nRepos)
+	}
+	lost := 0
+	for _, r := range got {
+		if !r.Tombstone {
+			lost++
+		}
+	}
+	if lost > 0 {
+		t.Fatalf("lost %d/%d tombstones under concurrent SetTombstone", lost, nRepos)
+	}
+}
+
 func mkRepos(repoNames ...string) []*zoekt.Repository {
 	ret := make([]*zoekt.Repository, 0, len(repoNames))
 	for i, n := range repoNames {

@@ -19,63 +19,59 @@ import (
 // error is returned. It is recommended to fallback to re-indexing in that
 // case.
 func mergeMeta(o *index.Options) error {
-	todo := map[string]string{}
 	for _, fn := range o.FindAllShards() {
-		repos, md, err := index.ReadMetadataPath(fn)
-		if err != nil {
-			return err
-		}
-
-		var repo *zoekt.Repository
-		for _, cand := range repos {
-			if cand.Name == o.RepositoryDescription.Name {
-				repo = cand
-				break
+		err := index.WithMetaLock(fn, func() error {
+			repos, md, err := index.ReadMetadataPath(fn)
+			if err != nil {
+				return err
 			}
-		}
 
-		if repo == nil {
-			return fmt.Errorf("mergeMeta: could not find repo %s in shard %s", o.RepositoryDescription.Name, fn)
-		}
+			var repo *zoekt.Repository
+			for _, cand := range repos {
+				if cand.Name == o.RepositoryDescription.Name {
+					repo = cand
+					break
+				}
+			}
 
-		if updated, err := repo.MergeMutable(&o.RepositoryDescription); err != nil {
-			return err
-		} else if !updated {
-			// This shouldn't happen, but ignore it if it does. We may be working on
-			// an interrupted shard. This helps us converge to something correct.
-			continue
-		}
+			if repo == nil {
+				return fmt.Errorf("mergeMeta: could not find repo %s in shard %s", o.RepositoryDescription.Name, fn)
+			}
 
-		var merged any
-		if md.IndexFormatVersion >= 17 {
-			merged = repos
-		} else {
-			// <= v16 expects a single repo, not a list.
-			merged = repo
-		}
+			if updated, err := repo.MergeMutable(&o.RepositoryDescription); err != nil {
+				return err
+			} else if !updated {
+				// This shouldn't happen, but ignore it if it does. We may be working on
+				// an interrupted shard. This helps us converge to something correct.
+				return nil
+			}
 
-		dst := fn + ".meta"
-		tmp, err := jsonMarshalTmpFile(merged, dst)
+			var merged any
+			if md.IndexFormatVersion >= 17 {
+				merged = repos
+			} else {
+				// <= v16 expects a single repo, not a list.
+				merged = repo
+			}
+
+			dst := fn + ".meta"
+			tmp, err := jsonMarshalTmpFile(merged, dst)
+			if err != nil {
+				return err
+			}
+
+			if err := os.Rename(tmp, dst); err != nil {
+				_ = os.Remove(tmp)
+				return err
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-
-		todo[tmp] = dst
-
-		// if we fail to rename, this defer will attempt to remove the tmp file.
-		defer os.Remove(tmp)
 	}
 
-	// best effort once we get here. Rename everything. Return error of last
-	// failure.
-	var renameErr error
-	for tmp, dst := range todo {
-		if err := os.Rename(tmp, dst); err != nil {
-			renameErr = err
-		}
-	}
-
-	return renameErr
+	return nil
 }
 
 // jsonMarshalFileTmp marshals v to the temporary file p + ".*.tmp" and
