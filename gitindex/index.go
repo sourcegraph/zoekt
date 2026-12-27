@@ -37,6 +37,7 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
@@ -1202,15 +1203,12 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 					continue
 				}
 
-				entry, err := currentTree.FindEntry(oldFileRelativeRootPath)
-				if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
-					// the file doesn't exist in this branch
-					continue
-				}
+				entry, err := findFileEntry(currentTree, oldFileRelativeRootPath)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("getting hash for file %q in branch %q: %w", oldFileRelativeRootPath, b, err)
 				}
-				if !entry.Mode.IsFile() {
+				if entry == nil {
+					// the file doesn't exist in this branch
 					continue
 				}
 
@@ -1244,6 +1242,36 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	changedOrDeletedPaths = uniq(changedOrDeletedPaths)
 
 	return repos, nil, changedOrDeletedPaths, nil
+}
+
+// findFileEntry returns the tree entry of the file at name, or nil if tree has
+// no file there. It does not read the file's blob.
+func findFileEntry(tree *object.Tree, name string) (*object.TreeEntry, error) {
+	entry, err := tree.FindEntry(name)
+	if err == nil {
+		if !entry.Mode.IsFile() {
+			return nil, nil
+		}
+		return entry, nil
+	}
+	if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+		return nil, nil
+	}
+
+	// If a parent of name is a file, symlink or submodule in this tree, go-git
+	// fails to read it as a tree, with the same error as for a tree missing from
+	// the repository. The closest parent it can find tells the two apart.
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		parent, parentErr := tree.FindEntry(dir)
+		if parentErr != nil {
+			continue
+		}
+		if parent.Mode != filemode.Dir {
+			return nil, nil
+		}
+		break
+	}
+	return nil, err
 }
 
 func prepareNormalBuild(options Options, repository *git.Repository) (repos map[fileKey]BlobLocation, branchVersions map[string]map[string]plumbing.Hash, err error) {
