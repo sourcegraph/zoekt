@@ -46,6 +46,7 @@ var nonAmbiguousExtensionsCheck = map[string]string{
 	".yml":   "YAML",
 	".xml":   "XML",
 	".pkl":   "Pkl",
+	".blood": "Blood",
 }
 
 func TestGetLanguageByAlias_UnsupportedLanguages(t *testing.T) {

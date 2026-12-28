@@ -72,6 +72,7 @@ fourthpower[x_] := square[square[x]]
 		{path: "file.go", content: "package main", expectedLanguages: []string{"Go"}},
 		{path: "file.magik", content: emptyContent, expectedLanguages: []string{"Magik"}},
 		{path: "file.apxc", content: emptyContent, expectedLanguages: []string{"Apex"}},
+		{path: "main.blood", content: "pub fn main() {}", expectedLanguages: []string{"Blood"}},
 		// Check that we classify cls files by content and not just by extension
 		{path: "command.cls", content: `\DeclareOption*{}`, expectedLanguages: []string{"TeX"}},
 		{path: "comment.CLS", content: "% TeX class", expectedLanguages: []string{"TeX"}},
