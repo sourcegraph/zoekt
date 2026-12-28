@@ -177,6 +177,8 @@ var unsupportedByEnryExtensionToNameMap = map[string]string{
 	".apxc":    "Apex",
 	".trigger": "Apex",
 	".magik":   "Magik",
+	// Blood, https://blood-lang.org
+	".blood": "Blood",
 }
 
 // nicheExtensionUsage keeps track of which (lang, extension) mappings
