@@ -45,6 +45,46 @@ func LowerRegexp(r *syntax.Regexp) *syntax.Regexp {
 	return &newRE
 }
 
+// hasUpper reports whether r contains an ASCII upper case letter. Character
+// classes that match both cases of every letter they contain, such as \w, do
+// not count. The parser expands \w to [0-9A-Z_a-z], so a class typed that way
+// can't be told apart from it.
+func hasUpper(r *syntax.Regexp) bool {
+	switch r.Op {
+	case syntax.OpLiteral:
+		return slices.ContainsFunc(r.Rune, isUpper)
+	case syntax.OpCharClass:
+		return slices.ContainsFunc(r.Rune, isUpper) && !matchesBothCases(r.Rune)
+	}
+
+	return slices.ContainsFunc(r.Sub, hasUpper)
+}
+
+func isUpper(c rune) bool {
+	return 'A' <= c && c <= 'Z'
+}
+
+// matchesBothCases reports whether class, a list of rune ranges as in
+// syntax.Regexp.Rune, contains either both or neither case of each ASCII
+// letter.
+func matchesBothCases(class []rune) bool {
+	contains := func(c rune) bool {
+		for i := 0; i < len(class); i += 2 {
+			if class[i] <= c && c <= class[i+1] {
+				return true
+			}
+		}
+		return false
+	}
+
+	for c := 'A'; c <= 'Z'; c++ {
+		if contains(c) != contains(c+'a'-'A') {
+			return false
+		}
+	}
+	return true
+}
+
 // OptimizeRegexp converts capturing groups to non-capturing groups.
 // Returns original input if an error is encountered
 //
