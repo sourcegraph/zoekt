@@ -38,6 +38,7 @@ Fields restrict your query to specific criteria. Here's a list of fields and the
 | `regex:`     |         | Regex pattern          | Matches content using a regular expression.                | `regex:foo.*bar`                       |
 | `repo:`      | `r:`    | Regex pattern          | Filters repositories by name.                              | `repo:github\.com/user/project$`       |
 | `sym:`       |         | Regex pattern          | Searches for symbol names.                                 | `sym:"MyFunction"`                     |
+| `topic:`     |         | Text                   | Filters repositories by topic, ignoring case.              | `topic:go`                             |
 | `branch:`    | `b:`    | Text                   | Matches branch names containing the value; `HEAD` selects the default branch. | `branch:main` |
 | `type:`      | `t:`    | `filematch`, `filename`, `file`, or `repo` | Limits result types.                   | `type:filematch`                       |
 
@@ -115,6 +116,18 @@ meta.license:Apache-.*
 ```
 
 Repositories without that metadata field do not match.
+
+### Filtering by Repository Topic
+
+`topic:` matches repositories that have the given topic, such as a GitHub or
+GitLab topic. The whole topic has to match, ignoring case:
+
+```plaintext
+topic:go -topic:deprecated
+```
+
+Topics come from the comma-separated `zoekt.topics` git config, which
+`zoekt-mirror-github` and `zoekt-mirror-gitlab` set.
 
 ### Result Type Control
 
@@ -253,6 +266,7 @@ field       = ( "archived:" , boolean )
             | ( "regex:" , text )
             | ( ( "repo:" | "r:" ) , text )
             | ( "sym:" , text )
+            | ( "topic:" , text )
             | ( ( "branch:" | "b:" ) , text )
             | ( ( "type:" | "t:" ) , type )
             | ( "meta." , metadata-name , ":" , text );

@@ -554,6 +554,95 @@ func TestIndexGitRepoPrefersConfiguredRepositoryName(t *testing.T) {
 	}
 }
 
+// An incremental index has to pick up zoekt.topics being changed or unset in
+// git config even when no commit changed.
+func TestIndexGitRepo_IncrementalTopicsConfig(t *testing.T) {
+	t.Parallel()
+
+	repoDir, _ := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:     repoDir,
+		Branches:    []string{"HEAD"},
+		Incremental: true,
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              indexDir,
+			DisableCTags:          true,
+		},
+	}
+
+	indexAndReadTopics := func(t *testing.T) (bool, string, bool) {
+		t.Helper()
+		updated, err := IndexGitRepo(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(shards) != 1 {
+			t.Fatalf("got %d shards, want 1", len(shards))
+		}
+		repositories, _, err := index.ReadMetadataPathAlive(shards[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		topics, ok := repositories[0].RawConfig["topics"]
+		return updated, topics, ok
+	}
+
+	steps := []struct {
+		name        string
+		setTopics   string
+		wantUpdated bool
+		wantTopics  string
+	}{
+		{name: "initial", setTopics: "go,search", wantUpdated: true, wantTopics: "go,search"},
+		{name: "unchanged", setTopics: "go,search", wantUpdated: false, wantTopics: "go,search"},
+		{name: "changed", setTopics: "go", wantUpdated: true, wantTopics: "go"},
+		{name: "unset", setTopics: "", wantUpdated: true, wantTopics: ""},
+		{name: "still unset", setTopics: "", wantUpdated: false, wantTopics: ""},
+	}
+	for _, step := range steps {
+		if step.setTopics != "" {
+			testutil.RunGit(t, repoDir, "config", "zoekt.topics", step.setTopics)
+		} else if err := exec.Command("git", "-C", repoDir, "config", "--unset-all", "zoekt.topics").Run(); err != nil {
+			var exitErr *exec.ExitError
+			// Exit status 5 means the key was already unset.
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+				t.Fatalf("%s: git config --unset-all: %v", step.name, err)
+			}
+		}
+
+		updated, topics, ok := indexAndReadTopics(t)
+		if updated != step.wantUpdated {
+			t.Errorf("%s: IndexGitRepo updated=%t, want %t", step.name, updated, step.wantUpdated)
+		}
+		if topics != step.wantTopics || ok != (step.wantTopics != "") {
+			t.Errorf("%s: RawConfig topics=%q present=%t, want %q", step.name, topics, ok, step.wantTopics)
+		}
+
+		searcher, err := search.NewDirectorySearcher(indexDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := searcher.Search(context.Background(), &query.Topic{Topic: "search"}, &zoekt.SearchOptions{})
+		searcher.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFiles := 0
+		if slices.Contains(strings.Split(step.wantTopics, ","), "search") {
+			wantFiles = 1
+		}
+		if len(res.Files) != wantFiles {
+			t.Errorf("%s: topic:search found %d files, want %d", step.name, len(res.Files), wantFiles)
+		}
+	}
+}
+
 func TestIndexGitRepoPreservesRepositoryNameOnTemplateError(t *testing.T) {
 	t.Parallel()
 

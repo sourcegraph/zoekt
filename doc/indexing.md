@@ -15,6 +15,10 @@ Parameters are in the `zoekt` section of the git-config.
 * `github-stars`, `github-forks`, `github-watchers`,
   `github-subscribers`: counters for github interactions
 
+* `topics`: comma-separated repository topics such as `go,code-search`, which
+  the `topic:` query filter matches. `zoekt-mirror-github` and
+  `zoekt-mirror-gitlab` set them from the code host.
+
 ## Examples
 
 ### gitea
