@@ -112,6 +112,22 @@ func TestParseQuery(t *testing.T) {
 		{"abc case:auto", &Substring{Pattern: "abc", CaseSensitive: false}},
 		{"ABC case:auto", &Substring{Pattern: "ABC", CaseSensitive: true}},
 		{"ABC case:\"auto\"", &Substring{Pattern: "ABC", CaseSensitive: true}},
+
+		// character classes that match both cases are not upper case
+		{`foo\w+`, &Regexp{Regexp: mustParseRE(`foo\w+`)}},
+		{`foo[[:alpha:]]+`, &Regexp{Regexp: mustParseRE(`foo[[:alpha:]]+`)}},
+		{`foo\pL+`, &Regexp{Regexp: mustParseRE(`foo\pL+`)}},
+		{`foo[^\W\d]+`, &Regexp{Regexp: mustParseRE(`foo[^\W\d]+`)}},
+		{`sym:foo\w+`, &Symbol{&Regexp{Regexp: mustParseRE(`foo\w+`)}}},
+		{`foo\W\S\D.`, &Regexp{Regexp: mustParseRE(`foo\W\S\D.`)}},
+		{`Foo\w+`, &Regexp{Regexp: mustParseRE(`Foo\w+`), CaseSensitive: true}},
+		{`foo\w+B`, &Regexp{Regexp: mustParseRE(`foo\w+B`), CaseSensitive: true}},
+		{`foo[A-Z]+`, &Regexp{Regexp: mustParseRE(`foo[A-Z]+`), CaseSensitive: true}},
+		{`foo[A-Fa-z]+`, &Regexp{Regexp: mustParseRE(`foo[A-Fa-z]+`), CaseSensitive: true}},
+		{`foo[^A]+`, &Regexp{Regexp: mustParseRE(`foo[^A]+`), CaseSensitive: true}},
+		{`foo\p{Lu}+`, &Regexp{Regexp: mustParseRE(`foo\p{Lu}+`), CaseSensitive: true}},
+		{`foo\w+ case:yes`, &Regexp{Regexp: mustParseRE(`foo\w+`), CaseSensitive: true}},
+
 		{"abc -f:def case:yes", NewAnd(
 			&Substring{Pattern: "abc", CaseSensitive: true},
 			&Not{Child: &Substring{Pattern: "def", FileName: true, CaseSensitive: true}},

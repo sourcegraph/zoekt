@@ -458,7 +458,7 @@ func (q *Regexp) setCase(k string) {
 	case "no":
 		q.CaseSensitive = false
 	case "auto":
-		q.CaseSensitive = !q.Regexp.Equal(LowerRegexp(q.Regexp))
+		q.CaseSensitive = hasUpper(q.Regexp)
 	}
 }
 

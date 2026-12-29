@@ -177,7 +177,9 @@ Zoekt supports three case sensitivity modes:
 - `case:auto` - Automatically detect based on pattern (default)
 
 In auto mode, if the pattern contains uppercase letters, the search will be
-case-sensitive; otherwise, it will be case-insensitive.
+case-sensitive; otherwise, it will be case-insensitive. Character classes that
+match both cases of a letter, such as `\w` or `[a-zA-Z]`, do not count as
+uppercase.
 
 ---
 
